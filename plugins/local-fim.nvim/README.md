@@ -44,7 +44,7 @@ upstream immutability, fixed per-tier caps (`ceil(len/3.2)`), deterministic orde
   config = function() require("local_fim").setup({ filetypes = { rust = true } }) end }
 ```
 
-Keys (insert): `<M-l>` accept all · `<M-w>` word · `<M-j>` line · `<M-x>` dismiss · `<M-\>` trigger now.
+Keys (insert): `<Tab>` accept all · `<C-e>` dismiss (both only while ghost text is visible; otherwise nvim-cmp/LuaSnip behave as before) · `<M-l>` accept all · `<M-w>` word · `<M-j>` line · `<M-x>` dismiss · `<M-\>` trigger now.
 Commands: `:LocalFimToggle`, `:LocalFimStatus`, `:LocalFimDebug` (prompt/raw/post-processed), `:LocalFimTrigger`.
 
 Requires a Rust parser for `vim.treesitter` (`:TSInstall rust` or any `parser/rust.so` on `runtimepath`).

@@ -31,6 +31,8 @@ M.defaults = {
     accept_word = "<M-w>",
     accept_line = "<M-j>",
     dismiss = "<M-x>",
+    accept_tab = "<Tab>", -- only while ghost text is visible (cmp/LuaSnip keep Tab otherwise)
+    dismiss_ctrl_e = "<C-e>", -- only while ghost text is visible
     trigger = "<M-\\>",
   },
   hl_group = "LocalFimGhost",

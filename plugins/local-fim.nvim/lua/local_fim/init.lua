@@ -21,6 +21,51 @@ local function hook_cmp()
   cmp.event:on("menu_closed", function()
     vim.schedule(ghost.unhide)
   end)
+  -- <Tab> accepts / <C-e> dismisses ONLY while our ghost text is showing; otherwise the
+  -- original nvim-cmp (NvChad) mapping runs untouched.
+  local k = config.options.keymaps
+  local okm, mapping = pcall(function()
+    return cmp.get_config().mapping or {}
+  end)
+  mapping = okm and mapping or {}
+  local function wrap(key, action)
+    if not key or key == "" then
+      return
+    end
+    local orig = mapping[key] or mapping[vim.fn.keytrans(vim.keycode(key))] -- cmp normalizes <C-e> -> <C-E>
+    local function run(mode, fallback)
+      local o = orig and orig[mode]
+      if o then
+        o(fallback)
+      else
+        fallback()
+      end
+    end
+    cmp.setup({
+      mapping = {
+        [key] = {
+          i = function(fallback)
+            if ghost.visible() and not cmp.visible() then
+              action()
+            else
+              run("i", fallback)
+            end
+          end,
+          s = function(fallback)
+            run("s", fallback)
+          end,
+        },
+      },
+    })
+  end
+  wrap(k.accept_tab, function()
+    ghost.accept("all")
+  end)
+  wrap(k.dismiss_ctrl_e, function()
+    trigger.cancel()
+    ghost.clear()
+  end)
+  cmp.__local_fim_wrapped = true
   -- nvim-cmp's own ghost text would draw over ours
   local okc, c = pcall(cmp.get_config)
   if okc and c.experimental and c.experimental.ghost_text then
@@ -48,6 +93,26 @@ local function set_keymaps()
     trigger.cancel()
     ghost.clear()
   end, "dismiss")
+  if not pcall(require, "cmp") then
+    local function expr_map(lhs, action)
+      if lhs and lhs ~= "" then
+        vim.keymap.set("i", lhs, function()
+          if ghost.visible() then
+            vim.schedule(action)
+            return ""
+          end
+          return vim.keycode(lhs)
+        end, { expr = true, silent = true, desc = "local-fim" })
+      end
+    end
+    expr_map(k.accept_tab, function()
+      ghost.accept("all")
+    end)
+    expr_map(k.dismiss_ctrl_e, function()
+      trigger.cancel()
+      ghost.clear()
+    end)
+  end
   map(k.trigger, function()
     trigger.trigger_now()
   end, "trigger")
