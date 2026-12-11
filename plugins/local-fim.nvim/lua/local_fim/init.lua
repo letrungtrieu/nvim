@@ -1,0 +1,145 @@
+local config = require("local_fim.config")
+local ghost = require("local_fim.ghost")
+local trigger = require("local_fim.trigger")
+
+local M = {}
+
+local cmp_hooked = false
+
+local function hook_cmp()
+  if cmp_hooked then
+    return
+  end
+  local ok, cmp = pcall(require, "cmp")
+  if not ok then
+    return
+  end
+  cmp_hooked = true
+  cmp.event:on("menu_opened", function()
+    ghost.hide()
+  end)
+  cmp.event:on("menu_closed", function()
+    vim.schedule(ghost.unhide)
+  end)
+  -- nvim-cmp's own ghost text would draw over ours
+  local okc, c = pcall(cmp.get_config)
+  if okc and c.experimental and c.experimental.ghost_text then
+    vim.notify("local-fim: nvim-cmp `experimental.ghost_text` is enabled and will overlap; disable it.", vim.log.levels.WARN)
+  end
+end
+
+local function set_keymaps()
+  local k = config.options.keymaps
+  local function map(lhs, fn, desc)
+    if lhs and lhs ~= "" then
+      vim.keymap.set("i", lhs, fn, { silent = true, desc = "local-fim: " .. desc })
+    end
+  end
+  map(k.accept, function()
+    ghost.accept("all")
+  end, "accept all")
+  map(k.accept_word, function()
+    ghost.accept("word")
+  end, "accept word")
+  map(k.accept_line, function()
+    ghost.accept("line")
+  end, "accept line")
+  map(k.dismiss, function()
+    trigger.cancel()
+    ghost.clear()
+  end, "dismiss")
+  map(k.trigger, function()
+    trigger.trigger_now()
+  end, "trigger")
+end
+
+local function fmt_status()
+  local S = trigger.state
+  local o = config.options
+  local lines = {
+    ("local-fim: %s | url=%s | fim_order=%s | L1=%s L2=%s | cache_reuse=%s"):format(
+      o.enabled and "ON" or "OFF", o.url, o.fim_order, tostring(o.use_l1), tostring(o.use_l2), tostring(o.cache_reuse)),
+  }
+  local l = S.last
+  if not l then
+    lines[#lines + 1] = "no request yet"
+    return lines
+  end
+  if l.error then
+    lines[#lines + 1] = ("last request (%s) ERROR: %s"):format(l.time or "?", l.error)
+    return lines
+  end
+  local t, m = l.timings or {}, l.debug_meta or {}
+  local est = m.est_tokens or {}
+  local hashes = m.tier_hashes or {}
+  lines[#lines + 1] = ("last (%s): mode=%s stop=%s stale_dropped=%s round-trip=%.0fms"):format(
+    l.time, l.mode, tostring(l.stop), tostring(l.dropped_stale), l.took_ms or 0)
+  lines[#lines + 1] = ("  cache_n=%s prompt_n=%s prompt_ms=%.1f predicted_n=%s tok/s=%.1f"):format(
+    tostring(t.cache_n), tostring(t.prompt_n), t.prompt_ms or 0, tostring(t.predicted_n), t.predicted_per_second or 0)
+  lines[#lines + 1] = ("  est_tokens: L0=%s L1=%s L2=%s L3pre=%s L3suf=%s total=%s"):format(
+    est.l0, est.l1, est.l2, est.l3_prefix, est.l3_suffix, est.total)
+  lines[#lines + 1] = ("  tier_hashes: l0=%s l0_l1=%s l0_l1_l2=%s"):format(hashes.l0, hashes.l0_l1, hashes.l0_l1_l2)
+  lines[#lines + 1] = ("  anchor=%s@%s scope=%s"):format(tostring(l.anchor_kind), tostring(l.anchor_row), tostring(l.scope_key))
+  if l.ctx then
+    lines[#lines + 1] = ("  ctx: l1_files=%s l2_items=%s l2_complete=%s"):format(l.ctx.l1_files, l.ctx.l2_items, tostring(l.ctx.l2_complete))
+  end
+  return lines
+end
+
+function M.status()
+  return fmt_status()
+end
+
+local function open_debug()
+  local l = trigger.state.last
+  if not l or not l.prompt then
+    vim.notify("local-fim: nothing to show yet", vim.log.levels.INFO)
+    return
+  end
+  vim.cmd("botright new")
+  local b = vim.api.nvim_get_current_buf()
+  vim.bo[b].buftype, vim.bo[b].bufhidden, vim.bo[b].swapfile = "nofile", "wipe", false
+  local out = {}
+  vim.list_extend(out, fmt_status())
+  vim.list_extend(out, { "", "=== RAW COMPLETION ===" })
+  vim.list_extend(out, vim.split(l.raw or "", "\n", { plain = true }))
+  vim.list_extend(out, { "", "=== POST-PROCESSED ===" })
+  vim.list_extend(out, vim.split(l.text or "", "\n", { plain = true }))
+  vim.list_extend(out, { "", "=== PROMPT ===" })
+  vim.list_extend(out, vim.split(l.prompt, "\n", { plain = true }))
+  vim.api.nvim_buf_set_lines(b, 0, -1, false, out)
+  vim.bo[b].modifiable = false
+end
+
+function M.toggle()
+  local o = config.options
+  o.enabled = not o.enabled
+  if not o.enabled then
+    trigger.cancel()
+    ghost.clear()
+  end
+  vim.notify("local-fim " .. (o.enabled and "enabled" or "disabled"))
+end
+
+function M.setup(opts)
+  config.setup(opts)
+  ghost.setup_highlights()
+  vim.api.nvim_create_autocmd("ColorScheme", { callback = ghost.setup_highlights })
+  trigger.attach()
+  set_keymaps()
+  hook_cmp()
+  vim.api.nvim_create_autocmd("User", { pattern = "LazyDone", callback = hook_cmp })
+  vim.api.nvim_create_autocmd("InsertEnter", { once = true, callback = hook_cmp })
+
+  pcall(vim.api.nvim_del_user_command, "LocalFimToggle")
+  vim.api.nvim_create_user_command("LocalFimToggle", M.toggle, {})
+  vim.api.nvim_create_user_command("LocalFimStatus", function()
+    vim.notify(table.concat(fmt_status(), "\n"))
+  end, {})
+  vim.api.nvim_create_user_command("LocalFimDebug", open_debug, {})
+  vim.api.nvim_create_user_command("LocalFimTrigger", function()
+    trigger.trigger_now()
+  end, {})
+end
+
+return M
