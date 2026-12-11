@@ -16,7 +16,7 @@ return {
   {
     "mrcjkb/rustaceanvim",
 
-    version = "^6", -- Recommended
+    version = "^9", -- Requires Neovim >= 0.12 (uses client.attached_buffers instead of deprecated get_buffers_by_client_id)
 
     lazy = false, -- This plugin is already lazy
 
