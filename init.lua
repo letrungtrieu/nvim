@@ -1,3 +1,4 @@
+vim.opt.clipboard = "unnamedplus"
 vim.uv = vim.uv or vim.loop
 vim.fs = vim.fs or {}
 vim.fs.joinpath = vim.fs.joinpath or function(...)
@@ -17,16 +18,25 @@ end
 -- Wrapping start with pcall ensures graceful degradation to standard syntax highlighting.
 if vim.treesitter and vim.treesitter.start then
   local standard_treesitter_start = vim.treesitter.start
+  ---@diagnostic disable-next-line: duplicate-set-field
   vim.treesitter.start = function(target_buffer_identifier, target_language_name)
-    local start_call_successful, start_call_error_message = pcall(
+    local buf = target_buffer_identifier or vim.api.nvim_get_current_buf()
+    local lang = target_language_name or vim.treesitter.language.get_lang(vim.bo[buf].filetype)
+    if not lang then
+      return false
+    end
+
+    local ok, query = pcall(vim.treesitter.query.get, lang, "highlights")
+    if not ok or not query then
+      return false
+    end
+
+    local start_call_successful = pcall(
       standard_treesitter_start,
       target_buffer_identifier,
       target_language_name
     )
-    if not start_call_successful then
-      return false
-    end
-    return true
+    return start_call_successful
   end
 end
 

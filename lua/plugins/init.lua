@@ -73,16 +73,30 @@ return {
   {
     -- Treesitter grammar integration for syntax highlighting and AST queries
     "nvim-treesitter/nvim-treesitter",
-    opts = function(_, default_treesitter_options)
-      -- List of language parsers required for coding and LSP floating documentation windows
-      local required_language_parsers = { "zig", "markdown", "markdown_inline" }
-      for _, parser_name in ipairs(required_language_parsers) do
-        -- Add parser to ensure_installed only if not already registered in defaults
-        if not vim.tbl_contains(default_treesitter_options.ensure_installed, parser_name) then
-          table.insert(default_treesitter_options.ensure_installed, parser_name)
-        end
-      end
-      return default_treesitter_options
+    lazy = false,
+    build = ":TSUpdate",
+    opts = {
+      ensure_installed = {
+        "lua",
+        "luadoc",
+        "printf",
+        "vim",
+        "vimdoc",
+        "rust",
+        "zig",
+        "markdown",
+        "markdown_inline",
+      },
+    },
+    config = function(plugin)
+      -- nvim-treesitter `main` stores queries under `runtime/queries/`;
+      -- append it to rtp so highlights work across machines without manual :TSInstall!
+      vim.opt.rtp:append(plugin.dir .. "/runtime")
+
+      pcall(function()
+        dofile(vim.g.base46_cache .. "syntax")
+        dofile(vim.g.base46_cache .. "treesitter")
+      end)
     end,
   },
 
