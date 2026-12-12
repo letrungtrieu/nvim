@@ -97,6 +97,7 @@ M.base46 = {
     ["@lsp.type.string"] = { fg = "#CE9178" },
     ["@lsp.type.number"] = { fg = "#B5CEA8" },
     ["@lsp.type.boolean"] = { fg = "#569CD6" },
+    ["@lsp.type.lifetime"] = { fg = "#E06C75", italic = true },
   },
   -- Register highlight captures absent from default Base46 integration tables
   -- Base46 compiles hl_add into the defaults cache so they persist across sessions
@@ -117,6 +118,7 @@ M.base46 = {
     ["@lsp.type.method"] = { fg = "#DCDCAA" },
     ["@lsp.type.enumMember"] = { fg = "#4FC1FF" },
     ["@lsp.type.const"] = { fg = "#4FC1FF" },
+    ["@lsp.type.lifetime"] = { fg = "#E06C75", italic = true },
   },
 }
 
