@@ -13,10 +13,8 @@ return {
       width = 25,
     },
 
-    -- THÊM PHẦN NÀY ĐỂ BỎ BẰNG FILTER CỦA GIT IGNORE
     git = {
       enable = true,
-      ignore = false, -- Cho phép hiện các file bị git ignore (như .env)
     },
 
     renderer = {
@@ -32,7 +30,8 @@ return {
 
     filters = {
       dotfiles = false,
-      custom = { ".git", "node_modules", ".cache" },
+      git_ignored = false, -- Cho phép hiện các file bị git ignore (như .env)
+      custom = { "^\\.git$", "^node_modules$", "^\\.cache$" },
     },
 
     actions = {
