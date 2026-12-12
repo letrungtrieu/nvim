@@ -21,3 +21,10 @@ vim.api.nvim_create_autocmd("BufWritePost", {
   end,
 })
 
+-- Tự động vào chế độ nhập sau khi buffer terminal đã được gắn
+vim.api.nvim_create_autocmd({ "TermOpen", "BufWinEnter" }, {
+  pattern = "term://*",
+  callback = function()
+    vim.cmd "startinsert"
+  end,
+})

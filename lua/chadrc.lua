@@ -122,4 +122,8 @@ M.base46 = {
   },
 }
 
+M.term = {
+  startinsert = false,
+}
+
 return M
