@@ -9,7 +9,21 @@ return {
     config = function()
       require("local_fim").setup {
         url = "http://127.0.0.1:8012/completion",
-        filetypes = { rust = true },
+        use_l2 = true,
+        idea_marker = "@",
+        suppress_in_comments = true,
+        single_line_non_idea = true,
+        filetypes = {
+          rust = true,
+          lua = true,
+          python = true,
+          go = true,
+          zig = true,
+          typescript = true,
+          javascript = true,
+          swift = true,
+          kotlin = true,
+        },
       }
     end,
   },

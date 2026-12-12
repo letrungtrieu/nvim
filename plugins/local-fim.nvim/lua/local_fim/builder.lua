@@ -2,7 +2,7 @@
 -- Six KV-cache invariants (see README):
 --   1 upstream immutability (dedupe only removes from L2)   2 fixed per-tier caps
 --   3 deterministic ordering                                4 L2 frozen per scope_key (caller)
---   5 empty-fn / todo!() handling (L3 collector + postprocess)  6 clean BPE boundaries + debug_meta
+--   5 empty-fn / todo!() / idea_comment handling            6 clean BPE boundaries + debug_meta
 local util = require("local_fim.util")
 
 local M = {}
@@ -79,7 +79,7 @@ local function render(items)
 end
 
 --- @param snap table { repo_name, current_path, l1 = {}, l2 = {}, prefix, suffix, mode }
---- @param cfg  table { fim_order, budgets, use_l1, use_l2, n_predict_inline, n_predict_empty, cache_reuse }
+--- @param cfg  table { fim_order, budgets, use_l1, use_l2, n_predict_inline, n_predict_empty, n_predict_idea, single_line_non_idea, cache_reuse }
 function M.build(snap, cfg)
   local b = cfg.budgets
   local debug = { dropped = {} }
@@ -149,7 +149,21 @@ function M.build(snap, cfg)
 
   local prompt = l0 .. l1 .. l2 .. l3
 
-  local n_predict = (snap.mode == "empty_fn_body") and cfg.n_predict_empty or cfg.n_predict_inline
+  local single_line = (cfg.single_line_non_idea == true) and (snap.mode ~= "idea_comment")
+  local n_predict
+  if snap.mode == "idea_comment" then
+    n_predict = cfg.n_predict_idea or 384
+  elseif not single_line and snap.mode == "empty_fn_body" then
+    n_predict = cfg.n_predict_empty or 320
+  else
+    n_predict = cfg.n_predict_inline or 64
+  end
+
+  local stop = vim.deepcopy(M.STOP)
+  if single_line then
+    table.insert(stop, 1, "\n")
+  end
+
   local params = {
     n_predict = n_predict,
     temperature = 0.0,
@@ -157,7 +171,7 @@ function M.build(snap, cfg)
     repeat_penalty = 1.0,
     cache_prompt = true,
     id_slot = 0,
-    stop = M.STOP,
+    stop = stop,
   }
   if cfg.cache_reuse ~= nil then
     params.n_cache_reuse = cfg.cache_reuse
@@ -178,6 +192,7 @@ function M.build(snap, cfg)
     l0_l1_l2 = util.sha(l0 .. l1 .. l2),
   }
   debug.mode = snap.mode
+  debug.single_line = single_line
   debug.fim_order = cfg.fim_order
   debug.bytes = #prompt
   debug.tier_bytes = { l0 = #l0, l1 = #l1, l2 = #l2 }

@@ -1,6 +1,6 @@
--- Treesitter helpers for Rust. Works on a buffer number OR a plain string, so the
--- exact same code serves the Neovim plugin and the headless benchmark generator.
--- Uses only the core vim.treesitter API (Neovim >= 0.10/0.13); no nvim-treesitter.
+-- Treesitter helpers (Rust structural analysis + generic multi-language comment detection).
+-- Works on a buffer number OR a plain string, so the exact same code serves the Neovim plugin
+-- and the headless benchmark generator. Uses only core vim.treesitter API.
 local util = require("local_fim.util")
 
 local Ctx = {}
@@ -8,7 +8,7 @@ Ctx.__index = Ctx
 
 local M = {}
 
-local COMMENT = { line_comment = true, block_comment = true }
+local COMMENT = { line_comment = true, block_comment = true, comment = true, comment_content = true }
 
 function M.available(lang)
   lang = lang or "rust"
@@ -79,6 +79,27 @@ local function pos_le(r1, c1, r2, c2)
   return r1 < r2 or (r1 == r2 and c1 <= c2)
 end
 
+--- Is (row, col) inside a comment node? Works for any Treesitter language.
+function Ctx:in_comment(row, col)
+  if not self.root then
+    return false
+  end
+  local c = col > 0 and (col - 1) or 0
+  local n = self.root:named_descendant_for_range(row, c, row, c)
+  while n do
+    local t = n:type()
+    if COMMENT[t] then
+      local sr, _, er = n:range()
+      if t == "line_comment" then
+        return sr == row
+      end
+      return sr <= row and row <= er
+    end
+    n = n:parent()
+  end
+  return false
+end
+
 --- Is (row, col) strictly inside the braces of a fn body?
 function Ctx:in_body(fn, row, col)
   local body = fn:field("body")[1]
@@ -90,9 +111,9 @@ function Ctx:in_body(fn, row, col)
 end
 
 --- Find the innermost function whose body contains the cursor, plus its enclosing
---- impl/trait and mod (any may be nil).
+--- impl/trait and mod (any may be nil). Rust-specific AST.
 function Ctx:enclosing(row, col)
-  if not self.root then
+  if not self.root or self.lang ~= "rust" then
     return nil
   end
   local n = self.root:named_descendant_for_range(row, col, row, col)
@@ -113,7 +134,7 @@ end
 
 --- Top-level (direct child of source_file / nearest container item) containing the position.
 function Ctx:top_item(row, col)
-  if not self.root then
+  if not self.root or self.lang ~= "rust" then
     return nil
   end
   local n = self.root:named_descendant_for_range(row, col, row, col)
@@ -317,6 +338,9 @@ end
 --- `use ...;` lines at the top level (document order).
 function Ctx:use_lines()
   local out = {}
+  if not self.root or self.lang ~= "rust" then
+    return out
+  end
   for c in self.root:iter_children() do
     if c:type() == "use_declaration" then
       out[#out + 1] = (self:text(c):gsub("%s+$", ""))

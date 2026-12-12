@@ -1,7 +1,8 @@
 -- Post-processing of raw completions:
 --   1. cut at Qwen stop tokens
---   2. empty_fn_body: brace balancing (string/char/comment aware) -> cut before the closing `}`
---   3. suffix-overlap de-duplication (last 1-2 lines / trailing chars equal to head of fim_suffix)
+--   2. single-line cap (for non-idea completions when `single_line = true`)
+--   3. empty_fn_body / idea_comment inside fn: brace balancing -> cut before the closing `}`
+--   4. suffix-overlap de-duplication
 local builder = require("local_fim.builder")
 
 local M = {}
@@ -50,7 +51,7 @@ function M.find_closing_brace(text, depth)
         end
       end
     elseif c == "r" and text:match('^r#*"', i) then
-      local hashes = text:match("^r(#*)\"", i)
+      local hashes = text:match('^r(#*)"', i)
       local close = '"' .. hashes
       local e = text:find(close, i + 2 + #hashes, true)
       if not e then
@@ -151,11 +152,34 @@ function M.dedupe_suffix(text, suffix)
 end
 
 --- @param raw string
---- @param ctx table { mode = "inline"|"empty_fn_body", suffix = string }
+--- @param ctx table { mode = "inline"|"empty_fn_body"|"idea_comment", suffix = string, single_line = boolean|nil, inside_fn = boolean|nil, line_indent = string|nil }
 function M.run(raw, ctx)
   local text, stopped = M.cut_stops(raw or "")
   local info = { stopped = stopped }
-  if ctx.mode == "empty_fn_body" then
+
+  if ctx.single_line then
+    local nl = text:find("\n", 1, true)
+    if nl then
+      text = text:sub(1, nl - 1)
+      info.line_cut = true
+    end
+    text = M.dedupe_suffix(text, ctx.suffix or "")
+    if (ctx.suffix or ""):match("^%s*\n") or (ctx.suffix or ""):match("^%s*$") then
+      text = rtrim(text)
+    end
+    return text, info
+  end
+
+  if ctx.mode == "idea_comment" and ctx.line_indent ~= nil then
+    local lead = "\n" .. ctx.line_indent
+    if text:sub(1, #lead) == lead then
+      text = text:sub(#lead + 1)
+    elseif ctx.line_indent == "" and text:sub(1, 1) == "\n" then
+      text = text:sub(2)
+    end
+  end
+
+  if ctx.mode == "empty_fn_body" or (ctx.mode == "idea_comment" and ctx.inside_fn) then
     local idx = M.find_closing_brace(text, 1)
     if idx then
       text = text:sub(1, idx - 1)
@@ -164,7 +188,8 @@ function M.run(raw, ctx)
   end
   text = M.dedupe_suffix(text, ctx.suffix or "")
   -- the fim_suffix usually starts with "\n}" etc: don't leave a dangling blank line
-  if (ctx.suffix or ""):match("^%s*\n") or (ctx.suffix or ""):match("^%s*$") or ctx.mode == "empty_fn_body" then
+  if (ctx.suffix or ""):match("^%s*\n") or (ctx.suffix or ""):match("^%s*$")
+      or ctx.mode == "empty_fn_body" or ctx.mode == "idea_comment" then
     text = rtrim(text)
   end
   return text, info

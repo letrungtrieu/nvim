@@ -1,5 +1,6 @@
--- Trigger orchestration: debounce, hard cancellation, staleness checks.
+-- Trigger orchestration: debounce, hard cancellation, comment suppression, staleness checks.
 local config = require("local_fim.config")
+local comment = require("local_fim.comment")
 local ts = require("local_fim.treesitter")
 local l3 = require("local_fim.l3")
 local builder = require("local_fim.builder")
@@ -16,6 +17,7 @@ local S = {
   seq = 0, -- bumped on every cancel; async callbacks compare against it
   last_key = nil,
   last = nil, -- status of the most recent request
+  last_suppressed = nil,
   augroup = nil,
 }
 
@@ -34,10 +36,24 @@ local function eligible(buf)
   if not o.enabled or vim.b[buf].local_fim_disable then
     return false
   end
-  if vim.bo[buf].buftype ~= "" or not o.filetypes[vim.bo[buf].filetype] then
+  if vim.bo[buf].buftype ~= "" then
+    return false
+  end
+  local ft = vim.bo[buf].filetype
+  if type(o.filetypes) == "table" and not o.filetypes["*"] and not o.filetypes[ft] then
     return false
   end
   return in_insert()
+end
+
+local function comment_spec(buf, o)
+  return comment.spec(vim.bo[buf].commentstring, vim.bo[buf].filetype, o.idea_marker)
+end
+
+local function buf_lang(buf)
+  local ft = vim.bo[buf].filetype
+  local ok, lang = pcall(vim.treesitter.language.get_lang, ft)
+  return (ok and lang) or ft
 end
 
 function M.cancel()
@@ -75,7 +91,13 @@ local function send(buf, my_seq, tick, row, col, r, out, snapshot_info)
       S.last = { error = err, mode = r.mode, time = os.date("%H:%M:%S") }
       return
     end
-    local text = post.run(res.content or "", { mode = r.mode, suffix = r.suffix })
+    local text = post.run(res.content or "", {
+      mode = r.mode,
+      suffix = r.suffix,
+      single_line = out.debug_meta and out.debug_meta.single_line,
+      inside_fn = r.inside_fn,
+      line_indent = r.line_indent,
+    })
     S.last = {
       mode = r.mode, debug_meta = out.debug_meta, timings = res.timings or {}, took_ms = took,
       raw = res.content, text = text, prompt = out.prompt, scope_key = r.info and r.info.scope_key,
@@ -93,7 +115,7 @@ local function send(buf, my_seq, tick, row, col, r, out, snapshot_info)
       return
     end
     local replace_end
-    if r.info and r.info.body_kind == "todo" then
+    if r.info and r.info.body_kind == "todo" and r.info.placeholder then
       replace_end = { r.rest[1], r.rest[2] }
     end
     ghost.show({
@@ -103,7 +125,7 @@ local function send(buf, my_seq, tick, row, col, r, out, snapshot_info)
   end)
 end
 
-local function fire(buf, my_seq, tick, row, col)
+local function fire(buf, my_seq, tick, row, col, force)
   if my_seq ~= S.seq or not vim.api.nvim_buf_is_valid(buf) or not eligible(buf) then
     return
   end
@@ -111,35 +133,52 @@ local function fire(buf, my_seq, tick, row, col)
     return
   end
   local o = opts()
+  local spec = comment_spec(buf, o)
+  local lang = buf_lang(buf)
+  local ctx = ts.new(buf, lang) or ts.plain(buf)
+
+  if o.suppress_in_comments and not force then
+    local sup, reason = comment.should_suppress(ctx, row, col, spec)
+    if sup then
+      S.last_suppressed = { reason = reason, row = row, col = col, time = os.date("%H:%M:%S") }
+      return
+    end
+  end
+
   local root = lsp_context.root_of(buf)
   local rel = relpath(buf, root)
-  local ctx = ts.new(buf) or ts.plain(buf)
-  local r = l3.collect(ctx, row, col, rel, o.budgets, { anchor = ctx.root and "ts" or "window" })
+  local r = l3.collect(ctx, row, col, rel, o.budgets, {
+    anchor = (ctx.root and ctx.lang == "rust") and "ts" or "window",
+    comment_spec = spec,
+  })
   local snap = {
     repo_name = o.repo_name or (root and vim.fs.basename(root)) or "repo",
     current_path = rel, prefix = r.prefix, suffix = r.suffix, mode = r.mode, l1 = {}, l2 = {},
   }
-  if o.use_l1 and root and ctx.root then
+  if o.use_l1 and root and ctx.root and ctx.lang == "rust" then
     snap.l1 = lsp_context.l1(buf, ctx, rel, root)
   end
+
+  local want_l2 = o.use_l2 or (r.mode == "idea_comment")
+  local build_cfg = (want_l2 and not o.use_l2) and vim.tbl_extend("force", o, { use_l2 = true }) or o
 
   local function go(l2_items, l2_complete)
     if my_seq ~= S.seq or vim.api.nvim_buf_get_changedtick(buf) ~= tick then
       return
     end
     snap.l2 = l2_items or {}
-    local out = builder.build(snap, o)
+    local out = builder.build(snap, build_cfg)
     send(buf, my_seq, tick, row, col, r, out, { l2_complete = l2_complete, l1_files = #snap.l1, l2_items = #snap.l2 })
   end
 
-  if o.use_l2 and root and ctx.root and r.info then
+  if want_l2 and root and ctx.root and ctx.lang == "rust" and r.info then
     lsp_context.l2(buf, ctx, r.info, rel, root, go)
   else
     go({}, true)
   end
 end
 
-local function schedule(delay)
+local function schedule(delay, force)
   local buf = vim.api.nvim_get_current_buf()
   local tick = vim.api.nvim_buf_get_changedtick(buf)
   local c = vim.api.nvim_win_get_cursor(0)
@@ -155,7 +194,7 @@ local function schedule(delay)
     if not timer:is_closing() then
       timer:close()
     end
-    local ok, err = pcall(fire, buf, my_seq, tick, row, col)
+    local ok, err = pcall(fire, buf, my_seq, tick, row, col, force)
     if not ok then
       S.last = { error = "fire: " .. tostring(err), time = os.date("%H:%M:%S") }
     end
@@ -181,6 +220,19 @@ function M.on_event(kind)
   end
   S.last_key = key
 
+  local o = opts()
+  if o.suppress_in_comments then
+    local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+    local sup, reason = comment.should_suppress_line(line, col, comment_spec(buf, o))
+    if sup then
+      M.cancel()
+      ghost.clear()
+      S.prev_tick = tick
+      S.last_suppressed = { reason = reason, row = row, col = col, time = os.date("%H:%M:%S") }
+      return
+    end
+  end
+
   local g = ghost.get()
   if g and g.buf == buf then
     if g.tick == tick and g.cursor[1] == row and g.cursor[2] == col then
@@ -203,8 +255,7 @@ function M.on_event(kind)
   ghost.clear()
   local text_changed = kind ~= "InsertEnter" and S.prev_tick ~= tick
   S.prev_tick = tick
-  local o = opts()
-  schedule(text_changed and o.debounce_ms or o.cursor_debounce_ms)
+  schedule(text_changed and o.debounce_ms or o.cursor_debounce_ms, false)
 end
 
 --- Immediate request (user command / key).
@@ -215,7 +266,7 @@ function M.trigger_now()
   end
   M.cancel()
   ghost.clear()
-  schedule(0)
+  schedule(0, true)
 end
 
 function M.attach()

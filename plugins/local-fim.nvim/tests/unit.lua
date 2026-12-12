@@ -3,6 +3,7 @@ local here = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.rtp:prepend(here)
 local post = require("local_fim.postprocess")
 local builder = require("local_fim.builder")
+local comment = require("local_fim.comment")
 local ts = require("local_fim.treesitter")
 local l3 = require("local_fim.l3")
 local sk = require("local_fim.skeleton")
@@ -29,12 +30,62 @@ eq("char literal brace", post.run("let c = '}';\n    c\n}", { mode = "empty_fn_b
 eq("lifetime not char", post.run("fn f<'a>(x: &'a str) {}\n    1\n}", { mode = "empty_fn_body", suffix = "\n}\n" }), "fn f<'a>(x: &'a str) {}\n    1")
 eq("raw string", post.run('let s = r#"}"#;\n    s\n}', { mode = "empty_fn_body", suffix = "\n}\n" }), 'let s = r#"}"#;\n    s')
 eq("no closing brace kept", post.run("a;\n    b;", { mode = "empty_fn_body", suffix = "\n}\n" }), "a;\n    b;")
+eq("single line cut", post.run("let a = 1;\n    let b = 2;", { mode = "inline", suffix = "\n}\n", single_line = true }), "let a = 1;")
+eq("idea strips duplicate leading indent newline", post.run("\n    let a = 1;\n    a\n}", { mode = "idea_comment", suffix = "\n}\n", inside_fn = true, line_indent = "    " }), "let a = 1;\n    a")
 eq("dedupe last line", post.dedupe_suffix("foo();\n}", "\n}\n"), "foo();")
 eq("dedupe two lines", post.dedupe_suffix("a;\n    }\n}", "    }\n}\n"), "a;")
 eq("dedupe chars", post.dedupe_suffix("x + 1)", ")\n"), "x + 1")
 eq("no false dedupe", post.dedupe_suffix("foo(a)", "\n}"), "foo(a)")
 
--- treesitter / l3 ----------------------------------------------------------------------------
+-- comment & idea detection -----------------------------------------------------------------
+local rs_spec = comment.spec("// %s", "rust", "@")
+local py_spec = comment.spec("# %s", "python", "@")
+local lua_spec = comment.spec("-- %s", "lua", "@")
+eq("rust spec", rs_spec.idea_prefix, "//@")
+eq("python spec", py_spec.idea_prefix, "#@")
+eq("lua spec", lua_spec.idea_prefix, "--@")
+
+eq("suppress //@ line", (comment.should_suppress_line("    //@ tinh tong", 17, rs_spec)), true)
+eq("suppress auto //", (comment.should_suppress_line("    // ", 7, rs_spec)), true)
+eq("suppress partial /", (comment.should_suppress_line("    /", 5, rs_spec)), true)
+eq("allow cleared indent", (comment.should_suppress_line("    ", 4, rs_spec)), false)
+eq("allow division expr", (comment.should_suppress_line("    let x = a / b;", 18, rs_spec)), false)
+eq("allow url in string", (comment.should_suppress_line('    let u = "https://a.b";', 26, rs_spec)), false)
+eq("suppress trailing inline comment", (comment.should_suppress_line("    let x = 1; // note", 22, rs_spec)), true)
+eq("suppress python #", (comment.should_suppress_line("    #", 5, py_spec)), true)
+eq("suppress lua partial -", (comment.should_suppress_line("    -", 5, lua_spec)), true)
+eq("ignore //@ts-ignore", (comment.is_idea_start("//@ts-ignore", rs_spec)), false)
+eq("ignore ///@ doc", (comment.is_idea_start("///@ doc", rs_spec)), false)
+eq("ignore ---@param", (comment.is_idea_start("---@param x number", lua_spec)), false)
+eq("accept //@ idea", (comment.is_idea_start("    //@ filter items", rs_spec)), true)
+
+local idea_src = [[
+fn process(v: &[i32]) -> Vec<i32> {
+    // regular comment above
+    //@ filter positive numbers
+    // and double them
+    
+}
+]]
+local ictx = ts.new(idea_src)
+local ir = l3.collect(ictx, 4, 4, "src/p.rs", defaults.budgets, { comment_spec = rs_spec })
+eq("idea mode detected", ir.mode, "idea_comment")
+eq("idea prefix rewritten in prompt", ir.prefix:find("// Implement: filter positive numbers", 1, true) ~= nil, true)
+eq("idea prefix drops //@ marker", ir.prefix:find("//@", 1, true), nil)
+eq("idea line_indent captured", ir.line_indent, "    ")
+
+local plain_comment_src = [[
+fn f() {
+    let a = 1;
+    // just a normal comment
+    
+}
+]]
+local pctx = ts.new(plain_comment_src)
+local pr = l3.collect(pctx, 3, 4, "src/p.rs", defaults.budgets, { comment_spec = rs_spec })
+eq("regular comment stays inline", pr.mode, "inline")
+
+-- treesitter / l3 --------------------------------------------------------------------------
 local src = [[
 use std::fmt;
 
@@ -83,7 +134,7 @@ local fn, impl = ctx:enclosing(10, 8)
 eq("signature types", ctx:signature_types(fn, impl), { "Bar", "Baz", "Foo" })
 eq("skeleton keeps pub fn sigs only", (sk.skeleton(ctx)):find("{ ... }", 1, true) ~= nil, true)
 
--- anchor: discrete jumps -----------------------------------------------------------------
+-- anchor: discrete jumps -------------------------------------------------------------------
 local big = { "fn big() {" }
 for i = 1, 400 do
   big[#big + 1] = "    let value_" .. i .. " = compute(" .. i .. ", other_argument_name);"
@@ -104,7 +155,7 @@ for a in pairs(anchors) do
   eq("anchor multiple of step", a % 32, 0)
 end
 
--- builder invariants -------------------------------------------------------------------------
+-- builder invariants -----------------------------------------------------------------------
 local cfg = vim.tbl_deep_extend("force", vim.deepcopy(defaults), { use_l1 = true, use_l2 = true })
 local snap = {
   repo_name = "r", current_path = "src/a.rs", prefix = "fn x() {\n    ", suffix = "\n}\n", mode = "inline",
@@ -130,6 +181,16 @@ eq("PSM order", o1.prompt:find("<|fim_prefix|>", 1, true) < o1.prompt:find("<|fi
 local spm = builder.build(snap, vim.tbl_deep_extend("force", cfg, { fim_order = "spm" }))
 eq("SPM order", spm.prompt:find("<|fim_suffix|>", 1, true) < spm.prompt:find("<|fim_prefix|>", 1, true), true)
 eq("tier hashes present", o1.debug_meta.tier_hashes.l0 ~= nil and o1.debug_meta.tier_hashes.l0_l1_l2 ~= nil, true)
+eq("inline stops on newline", o1.params.stop[1], "\n")
+eq("inline n_predict", o1.params.n_predict, 64)
+eq("params stop list", o1.params.stop[#o1.params.stop], "<|file_sep|>")
+eq("repeat_penalty", o1.params.repeat_penalty, 1.0)
+
+local idea_out = builder.build(vim.tbl_extend("force", snap, { mode = "idea_comment" }), cfg)
+eq("idea_comment allows multiline", idea_out.params.stop[1] ~= "\n", true)
+eq("idea_comment n_predict", idea_out.params.n_predict, 384)
+eq("idea_comment single_line false", idea_out.debug_meta.single_line, false)
+
 -- changing only L3 must not change L0/L1/L2 hashes
 snap.prefix = "fn x() {\n    let a"
 local o3 = builder.build(snap, cfg)
@@ -139,8 +200,6 @@ snap.l2[2].text = "struct Y2;"
 local o4 = builder.build(snap, cfg)
 eq("L1 hash stable when L2 changes", o4.debug_meta.tier_hashes.l0_l1, o1.debug_meta.tier_hashes.l0_l1)
 eq("L2 hash changes when L2 changes", o4.debug_meta.tier_hashes.l0_l1_l2 ~= o1.debug_meta.tier_hashes.l0_l1_l2, true)
-eq("params stop list", o1.params.stop[#o1.params.stop], "<|file_sep|>")
-eq("repeat_penalty", o1.params.repeat_penalty, 1.0)
 
 -- fixed caps: huge L1 never exceeds 1200 tokens
 local huge = {}

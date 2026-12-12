@@ -1,5 +1,6 @@
--- L3 collector: anchored prefix / short suffix / mode detection.
+-- L3 collector: anchored prefix / short suffix / mode detection (`inline`, `empty_fn_body`, `idea_comment`).
 local util = require("local_fim.util")
+local comment = require("local_fim.comment")
 
 local M = {}
 
@@ -198,7 +199,7 @@ function M.fallback_info(ctx, row, rel_path)
   return info
 end
 
---- @param opts table|nil { anchor = "ts"|"window", window_before = 64, window_after = 20 }
+--- @param opts table|nil { anchor = "ts"|"window", window_before = 64, window_after = 20, comment_spec = table|nil }
 function M.collect(ctx, row, col, rel_path, b, opts)
   opts = opts or {}
   local res = { mode = "inline" }
@@ -206,7 +207,7 @@ function M.collect(ctx, row, col, rel_path, b, opts)
   local info
   local cut_row, cut_col = row, col
   local rest_row, rest_col = row, col
-  if not fn and ctx:has_error() then
+  if not fn and ctx.lang == "rust" and ctx:has_error() then
     info = M.fallback_info(ctx, row, rel_path)
     res.info = info
   end
@@ -222,21 +223,45 @@ function M.collect(ctx, row, col, rel_path, b, opts)
       end
     end
   end
+  res.inside_fn = (info ~= nil)
+
+  -- Idea comment block immediately above cursor takes priority over inline / empty_fn_body.
+  local idea = opts.comment_spec and comment.find_idea_block(ctx, cut_row, opts.comment_spec) or nil
+  if idea then
+    res.mode = "idea_comment"
+    res.idea = idea
+  end
 
   local start_row, kind
   if opts.anchor == "window" then
-    start_row = math.max(0, cut_row - (opts.window_before or 64))
-    kind = "window"
+    if idea then
+      -- Give idea_comment full file context up to l3_prefix budget even without a TS parser.
+      start_row = M.pick_anchor(ctx, 0, cut_row, cut_col, b.l3_prefix, b.anchor_step)
+      kind = "file"
+    else
+      start_row = math.max(0, cut_row - (opts.window_before or 64))
+      kind = "window"
+    end
   else
     start_row, kind = M.choose_start(ctx, info, cut_row, cut_col, b)
     start_row = M.pick_anchor(ctx, start_row, cut_row, cut_col, b.l3_prefix, b.anchor_step)
   end
+  if idea and start_row > idea.start_row then
+    start_row = idea.start_row
+  end
 
   local pre_lines = ctx:get_lines(start_row, cut_row)
-  pre_lines[#pre_lines + 1] = ctx:line(cut_row):sub(1, cut_col) -- keeps indentation: NO trim
+  if idea then
+    comment.rewrite_prefix_lines(pre_lines, start_row, idea, opts.comment_spec)
+  end
+  local cur_before = ctx:line(cut_row):sub(1, cut_col) -- keeps indentation: NO trim
+  pre_lines[#pre_lines + 1] = cur_before
   res.prefix = table.concat(pre_lines, "\n")
+  if cur_before:match("^[ \t]*$") then
+    res.line_indent = cur_before
+  end
 
-  if opts.anchor == "window" then
+  if opts.anchor == "window" and not idea then
     res.suffix = M.pick_suffix(ctx, rest_row, rest_col, b.l3_suffix, opts.window_after or 20)
   else
     res.suffix = M.pick_suffix(ctx, rest_row, rest_col, b.l3_suffix, b.suffix_max_lines)

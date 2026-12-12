@@ -122,9 +122,14 @@ local function fmt_status()
   local S = trigger.state
   local o = config.options
   local lines = {
-    ("local-fim: %s | url=%s | fim_order=%s | L1=%s L2=%s | cache_reuse=%s"):format(
-      o.enabled and "ON" or "OFF", o.url, o.fim_order, tostring(o.use_l1), tostring(o.use_l2), tostring(o.cache_reuse)),
+    ("local-fim: %s | url=%s | fim_order=%s | L1=%s L2=%s | single_line=%s | idea=%s | cache_reuse=%s"):format(
+      o.enabled and "ON" or "OFF", o.url, o.fim_order, tostring(o.use_l1), tostring(o.use_l2),
+      tostring(o.single_line_non_idea), tostring(o.idea_marker), tostring(o.cache_reuse)),
   }
+  if S.last_suppressed then
+    local s = S.last_suppressed
+    lines[#lines + 1] = ("last suppressed (%s): reason=%s at (%d,%d)"):format(s.time, s.reason, s.row, s.col)
+  end
   local l = S.last
   if not l then
     lines[#lines + 1] = "no request yet"
@@ -137,8 +142,8 @@ local function fmt_status()
   local t, m = l.timings or {}, l.debug_meta or {}
   local est = m.est_tokens or {}
   local hashes = m.tier_hashes or {}
-  lines[#lines + 1] = ("last (%s): mode=%s stop=%s stale_dropped=%s round-trip=%.0fms"):format(
-    l.time, l.mode, tostring(l.stop), tostring(l.dropped_stale), l.took_ms or 0)
+  lines[#lines + 1] = ("last (%s): mode=%s single_line=%s stop=%s stale_dropped=%s round-trip=%.0fms"):format(
+    l.time, l.mode, tostring(m.single_line), tostring(l.stop), tostring(l.dropped_stale), l.took_ms or 0)
   lines[#lines + 1] = ("  cache_n=%s prompt_n=%s prompt_ms=%.1f predicted_n=%s tok/s=%.1f"):format(
     tostring(t.cache_n), tostring(t.prompt_n), t.prompt_ms or 0, tostring(t.predicted_n), t.predicted_per_second or 0)
   lines[#lines + 1] = ("  est_tokens: L0=%s L1=%s L2=%s L3pre=%s L3suf=%s total=%s"):format(
