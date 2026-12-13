@@ -5,6 +5,8 @@ local ts = require("local_fim.treesitter")
 local l3 = require("local_fim.l3")
 local builder = require("local_fim.builder")
 local post = require("local_fim.postprocess")
+local delim = require("local_fim.delim")
+local syntax = require("local_fim.syntax")
 local client = require("local_fim.client")
 local ghost = require("local_fim.ghost")
 local lsp_context = require("local_fim.lsp_context")
@@ -14,6 +16,7 @@ local M = {}
 local S = {
   timer = nil,
   req = nil,
+  req_ctx = nil,
   seq = 0, -- bumped on every cancel; async callbacks compare against it
   last_key = nil,
   last = nil, -- status of the most recent request
@@ -27,8 +30,12 @@ local function opts()
   return config.options
 end
 
+local function mode_prefix()
+  return vim.api.nvim_get_mode().mode:sub(1, 1)
+end
+
 local function in_insert()
-  return vim.api.nvim_get_mode().mode:sub(1, 1) == "i"
+  return mode_prefix() == "i"
 end
 
 local function eligible(buf)
@@ -46,6 +53,18 @@ local function eligible(buf)
   return in_insert()
 end
 
+local function eligible_fix(buf)
+  local o = opts()
+  if not o.enabled or vim.b[buf].local_fim_disable then
+    return false
+  end
+  if vim.bo[buf].buftype ~= "" then
+    return false
+  end
+  local mp = mode_prefix()
+  return mp == "n" or mp == "i"
+end
+
 local function comment_spec(buf, o)
   return comment.spec(vim.bo[buf].commentstring, vim.bo[buf].filetype, o.idea_marker)
 end
@@ -54,6 +73,49 @@ local function buf_lang(buf)
   local ft = vim.bo[buf].filetype
   local ok, lang = pcall(vim.treesitter.language.get_lang, ft)
   return (ok and lang) or ft
+end
+
+local function buf_indent_step(buf)
+  if not vim.bo[buf].expandtab then
+    return "\t"
+  end
+  local sw = vim.bo[buf].shiftwidth
+  if sw <= 0 then
+    sw = vim.bo[buf].tabstop
+  end
+  return string.rep(" ", sw > 0 and sw or 4)
+end
+
+local function compute_delim_meta(buf, ctx, r, lang)
+  local cut_line = ctx:line(r.cut[1])
+  local line_prefix = cut_line:sub(1, r.cut[2])
+  local rest_line = ctx:line(r.rest[1])
+  local suffix_line = rest_line:sub(r.rest[2] + 1)
+
+  -- Fast path: avoid scanning the buffer unless the current line itself has unclosed delimiters.
+  local initial_stack = {}
+  if line_prefix ~= "" and #delim.scan(line_prefix, lang).stack > 0 then
+    local buf_text = nil
+    if ctx:line_count() <= 5000 then
+      buf_text = table.concat(ctx:get_lines(0, ctx:line_count()), "\n")
+    end
+    initial_stack = delim.initial_stack({
+      lang = lang,
+      line_prefix = line_prefix,
+      suffix_line = suffix_line,
+      buf_text = buf_text,
+      prefix = r.prefix,
+      suffix = r.suffix,
+    })
+  end
+
+  return {
+    lang = lang,
+    line_prefix = line_prefix,
+    suffix_line = suffix_line,
+    initial_stack = initial_stack,
+    indent_step = buf_indent_step(buf),
+  }
 end
 
 function M.cancel()
@@ -67,6 +129,7 @@ function M.cancel()
     S.req:kill()
     S.req = nil
   end
+  S.req_ctx = nil
 end
 
 local function cmp_visible()
@@ -82,47 +145,143 @@ local function relpath(buf, root)
   return vim.fn.fnamemodify(name, ":t"), root
 end
 
-local function send(buf, my_seq, tick, row, col, r, out, snapshot_info)
+local function send(buf, my_seq, tick, row, col, r, out, snapshot_info, delim_meta, ctx, req_opts)
+  local o = opts()
+  req_opts = req_opts or {}
+  local is_fix = (req_opts.fix_mode == true)
+  local start_mode = req_opts.start_mode or "i"
   local t0 = vim.uv.hrtime()
+  local balanced = out.debug_meta and out.debug_meta.balanced_multiline == true
+  local stream_opts = nil
+  if balanced then
+    local lang = delim_meta and delim_meta.lang or ""
+    local init_stack = delim_meta and delim_meta.initial_stack or {}
+    local max_lines = o.balanced_max_lines or 16
+    local blank_indent = r.blank_line_indent
+    stream_opts = {
+      stream = true,
+      on_text = function(acc, delta)
+        local clean, stopped = post.cut_stops(acc)
+        if stopped then
+          return true, clean, "stop_token"
+        end
+        if blank_indent then
+          local first = clean:match("^([^\n]*)") or ""
+          if first:match("%S") then
+            local _, dedented = post.align_blank_indent(first, blank_indent)
+            if dedented then
+              return true, "", "dedented_stop"
+            end
+          end
+        end
+        local has_nl = delta:find("\n", 1, true) ~= nil
+        local check_underflow = (not has_nl) and (clean:find("\n", 1, true) ~= nil)
+          and (delta:find("[}%)%]]") ~= nil or lang == "lua")
+        if has_nl or check_underflow then
+          local bc = delim.check_balanced_cut(clean, {
+            lang = lang,
+            initial_stack = init_stack,
+            max_lines = max_lines,
+            streaming = true,
+          })
+          if bc.stop then
+            return true, clean:sub(1, bc.cut), bc.reason
+          end
+        end
+        return false
+      end,
+    }
+  end
+
+  S.req_ctx = { buf = buf, tick = tick, row = row, col = col }
   S.req = client.complete(out.prompt, out.params, function(err, res)
     S.req = nil
+    S.req_ctx = nil
     local took = (vim.uv.hrtime() - t0) / 1e6
     if err then
       S.last = { error = err, mode = r.mode, time = os.date("%H:%M:%S") }
+      if is_fix then
+        vim.notify("local-fim fix error: " .. tostring(err), vim.log.levels.WARN)
+      end
       return
     end
-    local text = post.run(res.content or "", {
+    local lang = delim_meta and delim_meta.lang or ""
+    local text, post_info = post.run(res.content or "", {
       mode = r.mode,
+      multiline_fix = r.multiline_fix,
+      prefix = r.prefix,
       suffix = r.suffix,
       single_line = out.debug_meta and out.debug_meta.single_line,
+      balanced_multiline = balanced,
+      balanced_max_lines = o.balanced_max_lines,
+      balanced_auto_close = o.balanced_auto_close,
+      lang = lang,
+      initial_stack = delim_meta and delim_meta.initial_stack,
+      line_prefix = delim_meta and delim_meta.line_prefix,
+      indent_step = delim_meta and delim_meta.indent_step,
       inside_fn = r.inside_fn,
       line_indent = r.line_indent,
+      blank_line_indent = r.blank_line_indent,
     })
+
+    local sv = nil
+    local fix_rejected_msg = nil
+    if is_fix then
+      local broken_trim = (r.broken or ""):gsub("%s+$", "")
+      if text == "" or text:gsub("%s+$", "") == broken_trim then
+        fix_rejected_msg = (r.diag and r.diag.has_error)
+          and "local-fim: could not generate a fix for this error"
+          or "local-fim: no fix needed"
+        text = ""
+      elseif ctx then
+        sv = syntax.validate_patch(ctx, lang, r.cut[1], r.cut[2], r.rest[1], r.rest[2], text)
+        if sv.available and sv.before_errs > 0 and sv.after_errs > sv.before_errs then
+          fix_rejected_msg = "local-fim: suggested fix did not resolve syntax error"
+          text = ""
+        end
+      end
+    elseif o.syntax_validate and ctx and text ~= "" then
+      text, sv = syntax.post_validate(ctx, lang, r.cut[1], r.cut[2], r.rest[1], r.rest[2], text, {
+        auto_closed = post_info and post_info.auto_closed == true,
+        drop_invalid = o.validate_drop_invalid == true,
+      })
+    end
+
     S.last = {
       mode = r.mode, debug_meta = out.debug_meta, timings = res.timings or {}, took_ms = took,
       raw = res.content, text = text, prompt = out.prompt, scope_key = r.info and r.info.scope_key,
       anchor_kind = r.anchor_kind, anchor_row = r.anchor_row, time = os.date("%H:%M:%S"), stop = res.stop_type,
-      dropped_stale = false, ctx = snapshot_info,
+      dropped_stale = false, ctx = snapshot_info, post_info = post_info, syntax_validation = sv,
     }
     -- staleness: anything moved/typed since the request started?
     local c = vim.api.nvim_win_get_cursor(0)
+    local mode_ok = is_fix and (mode_prefix() == start_mode) or in_insert()
     if my_seq ~= S.seq or not vim.api.nvim_buf_is_valid(buf) or vim.api.nvim_get_current_buf() ~= buf
-        or vim.api.nvim_buf_get_changedtick(buf) ~= tick or c[1] - 1 ~= row or c[2] ~= col or not in_insert() then
+        or vim.api.nvim_buf_get_changedtick(buf) ~= tick or c[1] - 1 ~= row or c[2] ~= col or not mode_ok then
       S.last.dropped_stale = true
       return
     end
     if text == "" then
+      if fix_rejected_msg then
+        vim.notify(fix_rejected_msg, vim.log.levels.INFO)
+      end
       return
     end
     local replace_end
-    if r.info and r.info.body_kind == "todo" and r.info.placeholder then
+    local fix_preview = false
+    if is_fix then
+      replace_end = { r.rest[1], r.rest[2] }
+      fix_preview = true
+    elseif r.info and r.info.body_kind == "todo" and r.info.placeholder then
       replace_end = { r.rest[1], r.rest[2] }
     end
     ghost.show({
       buf = buf, row = r.cut[1], col = r.cut[2], text = text, cursor = { row, col },
-      replace_end = replace_end, hidden = cmp_visible(),
+      cursor_byte = post_info and post_info.cursor_byte or nil,
+      replace_end = replace_end, fix_preview = fix_preview,
+      hidden = in_insert() and cmp_visible() or false,
     })
-  end)
+  end, stream_opts)
 end
 
 local function fire(buf, my_seq, tick, row, col, force)
@@ -148,17 +307,18 @@ local function fire(buf, my_seq, tick, row, col, force)
   local root = lsp_context.root_of(buf)
   local rel = relpath(buf, root)
   local r = l3.collect(ctx, row, col, rel, o.budgets, {
-    anchor = (ctx.root and ctx.lang == "rust") and "ts" or "window",
+    anchor = (ctx.root and ctx.lang == "rust") and "ts" or "discrete",
     comment_spec = spec,
   })
   local snap = {
     repo_name = o.repo_name or (root and vim.fs.basename(root)) or "repo",
     current_path = rel, prefix = r.prefix, suffix = r.suffix, mode = r.mode, l1 = {}, l2 = {},
   }
-  if o.use_l1 and root and ctx.root and ctx.lang == "rust" then
+  if o.use_l1 then
     snap.l1 = lsp_context.l1(buf, ctx, rel, root)
   end
 
+  local delim_meta = compute_delim_meta(buf, ctx, r, lang)
   local want_l2 = o.use_l2 or (r.mode == "idea_comment")
   local build_cfg = (want_l2 and not o.use_l2) and vim.tbl_extend("force", o, { use_l2 = true }) or o
 
@@ -168,11 +328,37 @@ local function fire(buf, my_seq, tick, row, col, force)
     end
     snap.l2 = l2_items or {}
     local out = builder.build(snap, build_cfg)
-    send(buf, my_seq, tick, row, col, r, out, { l2_complete = l2_complete, l1_files = #snap.l1, l2_items = #snap.l2 })
+    send(buf, my_seq, tick, row, col, r, out, { l2_complete = l2_complete, l1_files = #snap.l1, l2_items = #snap.l2 }, delim_meta, ctx)
   end
 
-  if want_l2 and root and ctx.root and ctx.lang == "rust" and r.info then
-    lsp_context.l2(buf, ctx, r.info, rel, root, go)
+  if want_l2 then
+    local l2_base, l2_hover = {}, {}
+    local l2_ok = true
+    local need_rust_l2 = (root ~= nil and ctx.root ~= nil and ctx.lang == "rust" and r.info ~= nil)
+    local pending = need_rust_l2 and 2 or 1
+    local function done_part()
+      pending = pending - 1
+      if pending == 0 then
+        local merged = {}
+        for _, it in ipairs(l2_base) do
+          merged[#merged + 1] = it
+        end
+        for _, it in ipairs(l2_hover) do
+          merged[#merged + 1] = it
+        end
+        go(merged, l2_ok)
+      end
+    end
+    if need_rust_l2 then
+      lsp_context.l2(buf, ctx, r.info, rel, root, function(items, complete)
+        l2_base, l2_ok = items or {}, complete
+        done_part()
+      end, { anchor_row = r.anchor_row })
+    end
+    lsp_context.l2_call_target(buf, r.cut[1], delim_meta.line_prefix, rel, function(items)
+      l2_hover = items or {}
+      done_part()
+    end)
   else
     go({}, true)
   end
@@ -269,6 +455,126 @@ function M.trigger_now()
   schedule(0, true)
 end
 
+local function fire_fix(buf, my_seq, tick, row, col, start_mode, range_start, range_end)
+  if my_seq ~= S.seq or not vim.api.nvim_buf_is_valid(buf) or not eligible_fix(buf) then
+    return
+  end
+  if vim.api.nvim_buf_get_changedtick(buf) ~= tick then
+    return
+  end
+  local o = opts()
+  local spec = comment_spec(buf, o)
+  local lang = buf_lang(buf)
+  local ctx = ts.new(buf, lang) or ts.plain(buf)
+
+  local fix_start = range_start or row
+  local fix_end = range_end or fix_start
+  if fix_end < fix_start then
+    fix_start, fix_end = fix_end, fix_start
+  end
+  local diag = syntax.inspect_range(buf, ctx, fix_start, fix_end, lang)
+  if not diag.broken:match("%S") then
+    if fix_start == fix_end then
+      -- If triggered on a blank line, check immediately adjacent line with an error
+      local found = nil
+      for _, cand_row in ipairs({ row - 1, row + 1 }) do
+        if cand_row >= 0 and cand_row < ctx:line_count() then
+          local d2 = syntax.inspect(buf, ctx, cand_row, lang)
+          if d2.broken:match("%S") and d2.has_error then
+            found, diag = cand_row, d2
+            break
+          end
+        end
+      end
+      if not found then
+        vim.notify("local-fim: current line is empty", vim.log.levels.INFO)
+        return
+      end
+      fix_start, fix_end = found, found
+    else
+      vim.notify("local-fim: selection is empty", vim.log.levels.INFO)
+      return
+    end
+  end
+
+  local root = lsp_context.root_of(buf)
+  local rel = relpath(buf, root)
+  local r = l3.collect_fix(ctx, fix_start, col, rel, o.budgets, {
+    anchor = (ctx.root and ctx.lang == "rust") and "ts" or "discrete",
+    end_row = fix_end,
+    lang = lang,
+    comment_spec = spec,
+    diag = diag,
+  })
+  if not r then
+    return
+  end
+  local snap = {
+    repo_name = o.repo_name or (root and vim.fs.basename(root)) or "repo",
+    current_path = rel, prefix = r.prefix, suffix = r.suffix, mode = r.mode,
+    multiline_fix = r.multiline_fix, l1 = {}, l2 = {},
+  }
+  if o.use_l1 then
+    snap.l1 = lsp_context.l1(buf, ctx, rel, root)
+  end
+  local delim_meta = {
+    lang = lang,
+    line_prefix = r.line_indent or "",
+    suffix_line = "",
+    initial_stack = {},
+    indent_step = buf_indent_step(buf),
+  }
+
+  local function go(l2_items, l2_complete)
+    if my_seq ~= S.seq or vim.api.nvim_buf_get_changedtick(buf) ~= tick then
+      return
+    end
+    snap.l2 = l2_items or {}
+    local out = builder.build(snap, o)
+    send(buf, my_seq, tick, row, col, r, out,
+      { l2_complete = l2_complete, l1_files = #snap.l1, l2_items = #snap.l2 },
+      delim_meta, ctx, { fix_mode = true, start_mode = start_mode })
+  end
+
+  if o.use_l2 and root and ctx.root and ctx.lang == "rust" and r.info then
+    lsp_context.l2(buf, ctx, r.info, rel, root, go, { anchor_row = r.anchor_row })
+  else
+    go({}, true)
+  end
+end
+
+--- Explicit syntax-fix request (`<M-f>` / `:LocalFimFix`), works in Normal, Insert, and Visual ranges.
+--- @param range_start integer|nil  0-based inclusive start row
+--- @param range_end integer|nil    0-based inclusive end row
+function M.fix_now(range_start, range_end)
+  local buf = vim.api.nvim_get_current_buf()
+  if not eligible_fix(buf) then
+    return
+  end
+  M.cancel()
+  ghost.clear()
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local c = vim.api.nvim_win_get_cursor(0)
+  local row, col = c[1] - 1, c[2]
+  local start_mode = mode_prefix()
+  local my_seq = S.seq
+  local ok, err = pcall(fire_fix, buf, my_seq, tick, row, col, start_mode, range_start, range_end)
+  if not ok then
+    S.last = { error = "fix: " .. tostring(err), time = os.date("%H:%M:%S") }
+    vim.notify("local-fim fix error: " .. tostring(err), vim.log.levels.WARN)
+  end
+end
+
+--- Visual-mode syntax fix (`x` mode `<M-f>`): captures selection, returns to Normal mode, runs fix_now(sr, er).
+function M.fix_visual()
+  local v_line = vim.fn.line("v")
+  local cur_line = vim.fn.line(".")
+  local sr = math.min(v_line, cur_line) - 1
+  local er = math.max(v_line, cur_line) - 1
+  vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+  M.fix_now(sr, er)
+end
+
 function M.attach()
   if S.augroup then
     return
@@ -279,6 +585,27 @@ function M.attach()
     group = g,
     callback = function(a)
       M.on_event(a.event)
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "CursorMoved", "TextChanged" }, {
+    group = g,
+    callback = function()
+      if in_insert() then
+        return
+      end
+      local gh = ghost.get()
+      if not gh and not S.req then
+        return
+      end
+      local buf = vim.api.nvim_get_current_buf()
+      local tick = vim.api.nvim_buf_get_changedtick(buf)
+      local c = vim.api.nvim_win_get_cursor(0)
+      local ref = gh and { buf = gh.buf, tick = gh.tick, row = gh.cursor[1], col = gh.cursor[2] } or S.req_ctx
+      if ref and ref.buf == buf and ref.tick == tick and ref.row == c[1] - 1 and ref.col == c[2] then
+        return
+      end
+      M.cancel()
+      ghost.clear()
     end,
   })
   vim.api.nvim_create_autocmd({ "InsertLeave", "BufLeave", "WinLeave" }, {
@@ -293,6 +620,12 @@ function M.attach()
     group = g,
     callback = function()
       lsp_context.invalidate_l1()
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufEnter", {
+    group = g,
+    callback = function(a)
+      lsp_context.invalidate_buf_l1(a.buf)
     end,
   })
   vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {

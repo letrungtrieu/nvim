@@ -29,48 +29,7 @@ map("n", "<Leader>dr", "<cmd>lua require'dap'.run_last()<CR>", { desc = "Debugge
 -- rustaceanvim
 map("n", "<Leader>dt", "<cmd>lua vim.cmd('RustLsp testables')<CR>", { desc = "Debugger testables" })
 
--- jump when use snip
-map("i", "<Tab>", function()
-  return require("luasnip").jumpable(1) and "<Plug>luasnip-jump-next" or "<Tab>"
-end, { expr = true })
-map("i", "<S-Tab>", function()
-  return require("luasnip").jumpable(1) and "<Plug>luasnip-jump-next" or "<Tab>"
-end, { expr = true })
-
 -- show diagnostic
-local function split(str)
-  local result = {}
-  for line in str:gmatch "([^\n]+)" do
-    table.insert(result, line)
-  end
-  return result
-end
-
-local function diagnostic()
-  local buf = vim.api.nvim_create_buf(false, true)
-  local diagnostics = vim.diagnostic.get(0)
-  local lines = {}
-
-  for _, d in ipairs(diagnostics) do
-    local prefix = (d.lnum + 1) .. ": "
-    local msg_lines = split(d.message)
-    msg_lines[1] = prefix .. msg_lines[1]
-    vim.list_extend(lines, msg_lines)
-  end
-
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-
-  vim.api.nvim_open_win(buf, true, {
-    relative = "cursor",
-    width = 60,
-    height = #lines,
-    col = 1,
-    row = 1,
-    border = "rounded",
-    style = "minial",
-  })
-end
-
 map("n", "<Leader>kk", vim.diagnostic.open_float, { desc = "Show diagnostic" })
 map("n", "<Leader>kl", vim.diagnostic.setqflist, { desc = "Show list diagnostics" })
 

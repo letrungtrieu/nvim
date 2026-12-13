@@ -5,7 +5,7 @@ local M = {}
 
 local ns = vim.api.nvim_create_namespace("local_fim_ghost")
 
---- state = { buf, row, col, text, tick, cursor = {row,col}, replace_end = {row,col}|nil, hidden, ids = {} }
+--- state = { buf, row, col, text, tick, cursor = {row,col}, cursor_byte = integer|nil, replace_end = {row,col}|nil, fix_preview = boolean|nil, hidden, ids = {} }
 local state = nil
 
 local function expand_tabs(s)
@@ -18,8 +18,8 @@ end
 
 function M.setup_highlights()
   local hl = config.options.hl_group
-  vim.api.nvim_set_hl(0, hl, { link = "Comment", default = true })
-  vim.api.nvim_set_hl(0, "LocalFimReplaced", { strikethrough = true, link = "Comment", default = true })
+  vim.api.nvim_set_hl(0, hl, { fg = "#6C7086", italic = true, default = true })
+  vim.api.nvim_set_hl(0, "LocalFimReplaced", { fg = "#E06C75", strikethrough = true, default = true })
 end
 
 local function clear_marks()
@@ -59,6 +59,35 @@ local function render()
   opts.priority = 4096
   local line_len = #(vim.api.nvim_buf_get_lines(buf, state.row, state.row + 1, false)[1] or "")
   local col = math.min(state.col, line_len)
+  if state.fix_preview and state.replace_end then
+    local er, ec = state.replace_end[1], state.replace_end[2]
+    local start_line = vim.api.nvim_buf_get_lines(buf, state.row, state.row + 1, false)[1] or ""
+    local end_line_len = #(vim.api.nvim_buf_get_lines(buf, er, er + 1, false)[1] or "")
+    local end_col = math.min(ec, end_line_len)
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, state.row, col, {
+      end_row = er, end_col = end_col, hl_group = "LocalFimReplaced", priority = 4000,
+    })
+    local fix_opts = {
+      hl_mode = "combine",
+      undo_restore = false,
+      priority = 4096,
+    }
+    if er == state.row and #lines == 1 then
+      if lines[1] ~= "" then
+        fix_opts.virt_text = { { "  → " .. expand_tabs(lines[1]), hl } }
+        fix_opts.virt_text_pos = "inline"
+      end
+    else
+      local indent = expand_tabs(start_line:sub(1, col))
+      local vl = { { { indent .. "→ " .. expand_tabs(lines[1]), hl } } }
+      for i = 2, #lines do
+        vl[#vl + 1] = { { expand_tabs(lines[i]), hl } }
+      end
+      fix_opts.virt_lines = vl
+    end
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, er, end_col, fix_opts)
+    return
+  end
   pcall(vim.api.nvim_buf_set_extmark, buf, ns, state.row, col, opts)
   if state.replace_end then
     local er, ec = state.replace_end[1], state.replace_end[2]
@@ -68,7 +97,7 @@ local function render()
   end
 end
 
---- @param s table { buf, row, col, text, cursor = {r,c}, replace_end = {r,c}|nil }
+--- @param s table { buf, row, col, text, cursor = {r,c}, cursor_byte = integer|nil, replace_end = {r,c}|nil, fix_preview = boolean|nil }
 function M.show(s)
   M.clear()
   if not s.text or s.text == "" then
@@ -76,7 +105,8 @@ function M.show(s)
   end
   state = {
     buf = s.buf, row = s.row, col = s.col, text = s.text,
-    cursor = s.cursor or { s.row, s.col }, replace_end = s.replace_end,
+    cursor = s.cursor or { s.row, s.col }, cursor_byte = s.cursor_byte, replace_end = s.replace_end,
+    fix_preview = s.fix_preview or false,
     tick = vim.api.nvim_buf_get_changedtick(s.buf), hidden = s.hidden or false,
   }
   render()
@@ -134,6 +164,12 @@ function M.consume(n)
   end
   state.col = state.col + n
   state.cursor = { state.cursor[1], state.cursor[2] + n }
+  if state.cursor_byte then
+    state.cursor_byte = state.cursor_byte - n
+    if state.cursor_byte <= 0 then
+      state.cursor_byte = nil
+    end
+  end
   state.tick = vim.api.nvim_buf_get_changedtick(state.buf)
   render()
   return true
@@ -166,6 +202,13 @@ local function chunk_for(text, kind)
   return text
 end
 
+local function pos_after(start_row, start_col, text)
+  local lines = vim.split(text, "\n", { plain = true })
+  local r = start_row + #lines - 1
+  local c = (#lines == 1) and (start_col + #lines[1]) or #lines[#lines]
+  return r, c
+end
+
 --- Accept (part of) the ghost text.  kind = "all" | "word" | "line".
 function M.accept(kind)
   if not M.visible() then
@@ -187,17 +230,29 @@ function M.accept(kind)
   end
   clear_marks()
   vim.api.nvim_buf_set_text(buf, s.row, s.col, er, ec, lines)
-  local new_row = s.row + #lines - 1
-  local new_col = (#lines == 1) and (s.col + #lines[1]) or #lines[#lines]
+  local new_row, new_col
+  if kind == "all" and s.cursor_byte and s.cursor_byte >= 0 and s.cursor_byte <= #chunk then
+    new_row, new_col = pos_after(s.row, s.col, chunk:sub(1, s.cursor_byte))
+  else
+    new_row, new_col = pos_after(s.row, s.col, chunk)
+  end
+  if vim.api.nvim_get_mode().mode:sub(1, 1) ~= "i" then
+    local target_line = vim.api.nvim_buf_get_lines(buf, new_row, new_row + 1, false)[1] or ""
+    new_col = math.max(0, math.min(new_col, #target_line - 1))
+  end
   pcall(vim.api.nvim_win_set_cursor, 0, { new_row + 1, new_col })
   local remaining = s.text:sub(#chunk + 1)
   if remaining == "" or kind == "all" then
     state = nil
     return true
   end
+  local rem_cursor = nil
+  if s.cursor_byte and s.cursor_byte > #chunk then
+    rem_cursor = s.cursor_byte - #chunk
+  end
   state = {
     buf = buf, row = new_row, col = new_col, text = remaining, cursor = { new_row, new_col },
-    tick = vim.api.nvim_buf_get_changedtick(buf), hidden = false,
+    cursor_byte = rem_cursor, tick = vim.api.nvim_buf_get_changedtick(buf), hidden = false,
   }
   render()
   return true

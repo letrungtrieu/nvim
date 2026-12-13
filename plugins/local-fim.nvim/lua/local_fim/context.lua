@@ -346,9 +346,9 @@ end
 --- Build L2 items for the function described by `info`.
 --- @param ctx      current-file treesitter ctx
 --- @param resolver function(name) -> { rel_path }
-function M.l2_items(root, ctx, info, cur_rel, resolver)
+function M.l2_items(root, ctx, info, cur_rel, resolver, opts)
   local items = {}
-  local cur_text = sk.current_file_context(ctx, info)
+  local cur_text = sk.current_file_context(ctx, info, nil, opts)
   if cur_text ~= "" then
     items[#items + 1] = { path = cur_rel, start_line = -1, text = cur_text, cur = true }
   end

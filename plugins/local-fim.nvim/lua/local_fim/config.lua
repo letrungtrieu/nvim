@@ -8,13 +8,18 @@ M.defaults = {
   filetypes = { rust = true },
   fim_order = "psm", -- "psm" | "spm"
   repo_name = nil, -- default: basename of the project root
-  use_l1 = false, -- GĐ3 (LSP/Treesitter file skeletons)
-  use_l2 = false, -- GĐ3 (type defs + impl signatures; always on for idea_comment)
+  use_l1 = true, -- cross-file skeletons (open buffers + related/sibling files)
+  use_l2 = true, -- type defs + impl sigs + same-file decls + LSP call-target hover
   cache_reuse = 64, -- sent per request as n_cache_reuse (0 = disabled)
   lsp_timeout_ms = 150,
   idea_marker = "@", -- idea start prefix = <comment_token> .. idea_marker (e.g. `//@`, `#@`, `--@`)
   suppress_in_comments = true, -- never request completions while inside comments or partial comment prefix (`/`, `#`)
-  single_line_non_idea = true, -- outside `idea_comment`, suggest only on the current cursor line
+  single_line_non_idea = true, -- outside `idea_comment`, stay single-line when balanced
+  balanced_multiline = true, -- stream non-idea: stop at first `\n` when balanced, continue until closing `}`, `)`, `]` (or `end` in Lua)
+  balanced_max_lines = 16, -- hard line cap when expanding an unbalanced block/call
+  balanced_auto_close = true, -- fallback: if still unbalanced after cap/n_predict, truncate to line 1 + auto-close with smart cursor
+  syntax_validate = true, -- validate normal FIM completions with Treesitter & micro-repair missing tokens (e.g. `;`)
+  validate_drop_invalid = false, -- if true, suppress completions that still introduce new Treesitter errors after micro-repair
   budgets = {
     l0 = 20,
     l1 = 1200,
@@ -27,6 +32,9 @@ M.defaults = {
     suffix_max_lines = 40,
   },
   n_predict_inline = 64,
+  n_predict_balanced = 192,
+  n_predict_fix = 128,
+  n_predict_fix_multi = 256,
   n_predict_empty = 320,
   n_predict_idea = 384,
   request_timeout_s = 20,
@@ -38,6 +46,7 @@ M.defaults = {
     accept_tab = "<Tab>", -- only while ghost text is visible (cmp/LuaSnip keep Tab otherwise)
     dismiss_ctrl_e = "<C-e>", -- only while ghost text is visible
     trigger = "<M-\\>",
+    fix = "<M-f>", -- Normal & Insert: detect syntax error on current line and suggest Mask-and-Infill fix
   },
   hl_group = "LocalFimGhost",
   debug_log = false,

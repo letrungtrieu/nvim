@@ -84,7 +84,15 @@ vim.fn.writefile({
 
 vim.o.swapfile = false
 local fim = require("local_fim")
-fim.setup({ url = "http://127.0.0.1:8099/completion", debounce_ms = 30, cursor_debounce_ms = 60, use_l1 = false, use_l2 = false })
+fim.setup({
+  url = "http://127.0.0.1:8099/completion",
+  debounce_ms = 30,
+  cursor_debounce_ms = 60,
+  use_l1 = false,
+  use_l2 = false,
+  balanced_max_lines = 4,
+  filetypes = { rust = true, go = true, lua = true },
+})
 local ghost = require("local_fim.ghost")
 local trigger = require("local_fim.trigger")
 
@@ -97,8 +105,8 @@ local function marks()
   return vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
 end
 
--- 1. Non-idea InsertEnter requests single-line completion only -----------------------------
-reply("let y = x + 1;\n    y")
+-- 1. Non-idea balanced_multiline streams SSE and early-stops at 1 line when balanced -------
+reply("    let y = x + 1;\n    y")
 vim.api.nvim_win_set_cursor(0, { 15, 4 })
 vim.api.nvim_input("A")
 wait(1500, function() return ghost.visible() end)
@@ -108,10 +116,12 @@ local req = last_request()
 check("request prompt has fim tokens", req and req.prompt:find("<|fim_prefix|>", 1, true) and req.prompt:find("<|fim_middle|>", 1, true) ~= nil)
 check("request uses cache_prompt + id_slot", req and req.cache_prompt == true and req.id_slot == 0)
 check("repeat_penalty 1.0", req and req.repeat_penalty == 1.0)
-check("n_predict inline (single-line)", req and req.n_predict == 64, req and req.n_predict)
-check("inline stop includes newline", req and req.stop and req.stop[1] == "\n", req and vim.inspect(req.stop))
+check("n_predict balanced (192)", req and req.n_predict == 192, req and req.n_predict)
+check("balanced inline uses SSE stream", req and req.stream == true, req and req.stream)
+check("balanced inline omits newline stop", req and req.stop and req.stop[1] ~= "\n", req and vim.inspect(req.stop))
+check("balanced inline early-stopped on balanced_newline", trigger.state.last and trigger.state.last.stop == "balanced_newline", trigger.state.last and trigger.state.last.stop)
 check("prompt starts with repo name", req and req.prompt:sub(1, 21) == "<|repo_name|>proj\n<|f", req and req.prompt:sub(1, 30))
-check("indentation kept at end of prefix", req and req.prompt:find("let x = 1;\n    <|fim_suffix|>", 1, true) ~= nil)
+check("blank inline line uses clean line-boundary FIM (no trailing spaces)", req and req.prompt:find("let x = 1;\n<|fim_suffix|>}\n", 1, true) ~= nil, req and req.prompt:sub(-80))
 local ms = marks()
 check("single-line extmark (virt_text only, no virt_lines)", #ms >= 1 and ms[1][4].virt_text ~= nil and ms[1][4].virt_lines == nil)
 
@@ -125,6 +135,7 @@ check("typed-through keeps ghost", ghost.visible() and ghost.get().text == "t y 
 check("typed-through sends no request", log_count() == n0, log_count() .. " vs " .. n0)
 
 -- 3. typing something else cancels + re-requests -------------------------------------------
+reply(" = 2;\n")
 vim.api.nvim_input("zz")
 wait(60, function() return false end)
 check("ghost cleared on divergence", not ghost.visible())
@@ -192,7 +203,180 @@ check("todo: accept replaces placeholder", l9 == "        self.a * 2", l9)
 vim.api.nvim_input("<Esc>")
 wait(50)
 
--- 6. cancellation: leaving insert mode kills the in-flight curl, response is dropped -------
+-- 6. Balanced multiline expands Go `func` through closing `}` and stops before next func ---
+vim.fn.writefile({
+  "package math",
+  "",
+  "func ",
+}, "/tmp/lf/proj/main.go")
+vim.cmd("edit /tmp/lf/proj/main.go")
+vim.bo.filetype = "go"
+vim.bo.commentstring = "// %s"
+vim.bo.expandtab = false
+vim.bo.tabstop = 4
+vim.bo.shiftwidth = 4
+local gobuf = vim.api.nvim_get_current_buf()
+reply("Add(a, b int) int {\n\treturn a + b\n}\n\nfunc Sub(a, b int) int {\n\treturn a - b\n}")
+vim.api.nvim_win_set_cursor(0, { 3, 5 })
+vim.api.nvim_input("A")
+wait(1500, function() return ghost.visible() end)
+check("go func ghost visible", ghost.visible())
+check("go func includes closing brace and drops second func", ghost.get() and ghost.get().text == "Add(a, b int) int {\n\treturn a + b\n}", ghost.get() and ghost.get().text)
+check("go func early-stopped cleanly", trigger.state.last and trigger.state.last.stop == "balanced_newline", trigger.state.last and trigger.state.last.stop)
+ghost.accept("all")
+local go_lines = vim.api.nvim_buf_get_lines(gobuf, 2, 5, false)
+check("go func accept inserts full balanced fn", vim.deep_equal(go_lines, { "func Add(a, b int) int {", "\treturn a + b", "}" }), vim.inspect(go_lines))
+vim.api.nvim_input("<Esc>")
+wait(50)
+
+-- 7. Unclosed long block hits balanced_max_lines -> Option 1 auto_close + smart cursor -----
+vim.api.nvim_buf_set_lines(gobuf, 0, -1, false, { "package math", "", "func " })
+reply("Big(x int) int {\n\ta := x + 1\n\tb := a * 2\n\tc := b + 3\n\td := c + 4\n\treturn d\n}")
+vim.api.nvim_win_set_cursor(0, { 3, 5 })
+vim.api.nvim_input("A")
+wait(1500, function() return ghost.visible() end)
+check("long unclosed func falls back to auto_close scaffold", ghost.get() and ghost.get().text == "Big(x int) int {\n\t\n}", ghost.get() and ghost.get().text)
+check("long unclosed func stopped at max_lines", trigger.state.last and trigger.state.last.stop == "max_lines", trigger.state.last and trigger.state.last.stop)
+ghost.accept("all")
+local ac_lines = vim.api.nvim_buf_get_lines(gobuf, 2, 5, false)
+local ac_cur = vim.api.nvim_win_get_cursor(0)
+check("auto_close inserted 3-line block", vim.deep_equal(ac_lines, { "func Big(x int) int {", "\t", "}" }), vim.inspect(ac_lines))
+check("auto_close placed cursor inside indented body", ac_cur[1] == 4 and ac_cur[2] == 1, vim.inspect(ac_cur))
+vim.api.nvim_input("<Esc>")
+wait(50)
+
+-- 8. Normal-mode `<M-f>` / fix_now() detects TS syntax error, previews diff, accepts fix ---
+vim.cmd("buffer " .. buf)
+vim.api.nvim_buf_set_lines(buf, 12, 16, false, {
+  "fn main() {",
+  "    let x = 1;",
+  "    let y = foo(1, 2;",
+  "}",
+})
+reply("let y = foo(1, 2);")
+vim.api.nvim_win_set_cursor(0, { 15, 10 })
+trigger.fix_now()
+wait(1500, function() return ghost.visible() end)
+check("normal-mode fix_now shows ghost", ghost.visible())
+req = last_request()
+check("fix_now uses Mask-and-Infill comment hint", req and req.prompt:find("// Fix error (missing `)`): let y = foo(1, 2;", 1, true) ~= nil, req and req.prompt:sub(-140))
+check("fix_now uses non-streaming single-line stop", req and req.stream ~= true and req.stop and req.stop[1] == "\n")
+local fms = marks()
+local has_strike, has_arrow = false, false
+for _, m in ipairs(fms) do
+  if m[4].hl_group == "LocalFimReplaced" then has_strike = true end
+  if m[4].virt_text and m[4].virt_text[1][1]:find("→ let y = foo(1, 2);", 1, true) then has_arrow = true end
+end
+check("fix_now renders strikethrough + arrow preview", has_strike and has_arrow, vim.inspect(fms))
+ghost.accept("all")
+local fixed_line = vim.api.nvim_buf_get_lines(buf, 14, 15, false)[1]
+check("normal-mode accept replaces broken line", fixed_line == "    let y = foo(1, 2);", fixed_line)
+
+-- 9. Normal-mode CursorMoved dismisses fix ghost cleanly -----------------------------------
+vim.api.nvim_buf_set_lines(buf, 14, 15, false, { "    let y = foo(1, 2;" })
+reply("let y = foo(1, 2);")
+vim.api.nvim_win_set_cursor(0, { 15, 10 })
+trigger.fix_now()
+wait(1500, function() return ghost.visible() end)
+check("fix ghost visible before normal move", ghost.visible())
+vim.api.nvim_input("k")
+wait(100)
+check("normal CursorMoved dismisses fix ghost", not ghost.visible())
+
+-- 10. Visual-range multiline fix renders virt_lines diff preview and replaces all lines ----
+vim.api.nvim_buf_set_lines(buf, 12, 16, false, {
+  "fn main() {",
+  "    let x = compute(",
+  "        1,",
+  "        2;",
+  "}",
+})
+reply("let x = compute(\n        1,\n        2,\n    );")
+vim.api.nvim_win_set_cursor(0, { 14, 4 })
+trigger.fix_now(13, 15)
+wait(1500, function() return ghost.visible() end)
+check("multiline fix_now shows ghost", ghost.visible())
+req = last_request()
+check("multiline fix uses /* */ block comment hint", req and req.prompt:find("/* Fix error", 1, true) ~= nil, req and req.prompt:sub(-160))
+check("multiline fix omits newline stop", req and req.stop and req.stop[1] ~= "\n")
+local mms = marks()
+local m_strike, m_vlines = false, false
+for _, m in ipairs(mms) do
+  if m[4].hl_group == "LocalFimReplaced" and m[4].end_row == 15 then m_strike = true end
+  if m[4].virt_lines and m[4].virt_lines[1][1][1]:find("→ let x = compute(", 1, true) then m_vlines = true end
+end
+check("multiline fix renders multiline strikethrough + virt_lines preview", m_strike and m_vlines, vim.inspect(mms))
+ghost.accept("all")
+local m_fixed = vim.api.nvim_buf_get_lines(buf, 13, 17, false)
+check("multiline fix accept replaces entire selection", vim.deep_equal(m_fixed, {
+  "    let x = compute(",
+  "        1,",
+  "        2,",
+  "    );",
+}), vim.inspect(m_fixed))
+
+-- 11. Normal FIM Treesitter micro-repair adds missing `;` in Rust --------------------------
+vim.api.nvim_buf_set_lines(buf, 12, 18, false, {
+  "fn main() {",
+  "    let x = 1;",
+  "    ",
+  "}",
+})
+reply("    let z = x + 1\n    z")
+vim.api.nvim_win_set_cursor(0, { 15, 4 })
+vim.api.nvim_input("A")
+wait(1500, function() return ghost.visible() end)
+check("micro-repair fixed missing ; in rust completion", ghost.get() and ghost.get().text == "let z = x + 1;", ghost.get() and ghost.get().text)
+check("micro-repair recorded repaired token", trigger.state.last and trigger.state.last.syntax_validation and trigger.state.last.syntax_validation.repaired == ";")
+vim.api.nvim_input("<Esc>")
+wait(50)
+
+-- 12. Open-buffer L1 includes declarations from another open buffer (cross-file context) ----
+vim.fn.writefile({
+  "pub fn add_pair(a: u32, b: u32) -> u32 {",
+  "    a + b",
+  "}",
+}, "/tmp/lf/proj/src/math.rs")
+vim.cmd("edit /tmp/lf/proj/src/math.rs")
+vim.bo.filetype = "rust"
+vim.cmd("buffer " .. buf)
+require("local_fim.config").options.use_l1 = true
+require("local_fim.lsp_context").invalidate_l1()
+vim.api.nvim_buf_set_lines(buf, 12, 16, false, {
+  "fn main() {",
+  "    let x = add_pair(",
+  "}",
+})
+reply("1, 2);")
+vim.api.nvim_win_set_cursor(0, { 14, 21 })
+vim.api.nvim_input("A")
+wait(1500, function() return ghost.visible() end)
+req = last_request()
+check("open-buffer L1 includes add_pair from math.rs", req and req.prompt:find("pub fn add_pair(a: u32, b: u32) -> u32 { ... }", 1, true) ~= nil, req and req.prompt:sub(1, 200))
+vim.api.nvim_input("<Esc>")
+wait(50)
+require("local_fim.config").options.use_l1 = false
+
+-- 13. Clean line-boundary FIM: model dedenting to close block stops stream immediately -----
+vim.api.nvim_buf_set_lines(buf, 12, 16, false, {
+  "fn main() {",
+  "    assert_eq!(meta.width, 100);",
+  "    assert_eq!(meta.height, 100);",
+  "    ",
+  "}",
+})
+reply("}\n\nfn next_fn() {\n    1\n}\n")
+trigger.state.last = nil
+vim.api.nvim_win_set_cursor(0, { 16, 4 })
+vim.api.nvim_input("A")
+wait(1500, function() return trigger.state.last ~= nil end)
+check("dedented block-close shows no ghost", not ghost.visible())
+check("dedented block-close early-stopped SSE stream", trigger.state.last and trigger.state.last.stop == "dedented_stop", trigger.state.last and trigger.state.last.stop)
+vim.api.nvim_input("<Esc>")
+wait(50)
+
+-- 14. cancellation: leaving insert mode kills the in-flight curl, response is dropped ------
+vim.cmd("buffer " .. buf)
 vim.api.nvim_buf_set_lines(buf, 14, 17, false, { "    " })
 vim.api.nvim_win_set_cursor(0, { 15, 4 })
 vim.api.nvim_input("A")

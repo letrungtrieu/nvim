@@ -119,6 +119,8 @@ M.base46 = {
     ["@lsp.type.enumMember"] = { fg = "#4FC1FF" },
     ["@lsp.type.const"] = { fg = "#4FC1FF" },
     ["@lsp.type.lifetime"] = { fg = "#E06C75", italic = true },
+    LocalFimGhost = { fg = "#6C7086", italic = true },
+    LocalFimReplaced = { fg = "#E06C75", strikethrough = true },
   },
 }
 

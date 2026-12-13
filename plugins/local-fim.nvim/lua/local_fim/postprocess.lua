@@ -1,9 +1,11 @@
 -- Post-processing of raw completions:
 --   1. cut at Qwen stop tokens
---   2. single-line cap (for non-idea completions when `single_line = true`)
---   3. empty_fn_body / idea_comment inside fn: brace balancing -> cut before the closing `}`
---   4. suffix-overlap de-duplication
+--   2. balanced_multiline (Option 2): cut at first balanced `\n` / outer closer, fallback to auto_close (Option 1)
+--   3. single-line cap (for strict non-idea single-line when `single_line = true`)
+--   4. empty_fn_body / idea_comment inside fn: brace balancing -> cut before the closing `}`
+--   5. balance-safe suffix-overlap de-duplication
 local builder = require("local_fim.builder")
+local delim = require("local_fim.delim")
 
 local M = {}
 
@@ -108,8 +110,56 @@ local function split(s)
   return out
 end
 
+local function indent_cols(ws, tabstop)
+  tabstop = tabstop or 4
+  local n = 0
+  for i = 1, #ws do
+    n = n + (ws:sub(i, i) == "\t" and tabstop or 1)
+  end
+  return n
+end
+
+--- Align a clean line-boundary completion with the blank line's existing `blank_line_indent`.
+--- Returns `aligned_text, dedented` where `dedented == true` means the model chose to exit
+--- the current indentation level (e.g. closing `}` or outer-scope item), so nothing should
+--- be inserted on this indented line.
+function M.align_blank_indent(text, blank_indent)
+  if not blank_indent or blank_indent == "" or not text or text == "" then
+    return text, false
+  end
+  local first_line = text:match("^([^\n]*)") or ""
+  if not first_line:match("%S") then
+    return "", false
+  end
+  local lead = first_line:match("^[ \t]*") or ""
+  if indent_cols(lead) < indent_cols(blank_indent) then
+    return "", true
+  end
+  if text:sub(1, #blank_indent) == blank_indent then
+    return text:sub(#blank_indent + 1), false
+  end
+  -- Same/deeper visual indentation using mixed tabs/spaces: strip the leading indent on line 1
+  -- so it does not double-indent after the buffer's existing `blank_indent`.
+  if indent_cols(lead) == indent_cols(blank_indent) then
+    return text:sub(#lead + 1), false
+  end
+  return text:sub(#blank_indent + 1), false
+end
+
+local function keeps_balance(orig, cand, opts)
+  if not opts or not opts.check_balance then
+    return true
+  end
+  if delim.is_balanced(orig, opts.lang, opts.initial_stack)
+      and not delim.is_balanced(cand, opts.lang, opts.initial_stack) then
+    return false
+  end
+  return true
+end
+
 --- Remove overlap between the end of `text` and the start of `suffix`.
-function M.dedupe_suffix(text, suffix)
+--- When `opts.check_balance` is true, refuses removals that break delimiter balance.
+function M.dedupe_suffix(text, suffix, opts)
   if suffix == "" or text == "" then
     return text
   end
@@ -137,7 +187,10 @@ function M.dedupe_suffix(text, suffix)
       for j = 1, #tl - k do
         keep[j] = tl[j]
       end
-      return rtrim(table.concat(keep, "\n"))
+      local cand = rtrim(table.concat(keep, "\n"))
+      if keeps_balance(text, cand, opts) then
+        return cand
+      end
     end
   end
   -- char-wise: trailing chars equal to head of suffix (e.g. completion ends with `)` and suffix starts with `)`)
@@ -145,17 +198,104 @@ function M.dedupe_suffix(text, suffix)
   local max = math.min(#text, #head)
   for len = max, 1, -1 do
     if text:sub(-len) == head:sub(1, len) and head:sub(1, len):match("%S") then
-      return text:sub(1, #text - len)
+      local cand = text:sub(1, #text - len)
+      if keeps_balance(text, cand, opts) then
+        return cand
+      end
     end
   end
   return text
 end
 
 --- @param raw string
---- @param ctx table { mode = "inline"|"empty_fn_body"|"idea_comment", suffix = string, single_line = boolean|nil, inside_fn = boolean|nil, line_indent = string|nil }
+--- @param ctx table { mode, suffix, single_line, balanced_multiline, balanced_max_lines, balanced_auto_close, lang, initial_stack, line_prefix, indent_step, inside_fn, line_indent }
 function M.run(raw, ctx)
   local text, stopped = M.cut_stops(raw or "")
   local info = { stopped = stopped }
+
+  if ctx.mode == "syntax_fix" then
+    if ctx.multiline_fix then
+      if ctx.line_indent ~= nil then
+        local lead = "\n" .. ctx.line_indent
+        if text:sub(1, #lead) == lead then
+          text = text:sub(#lead + 1)
+        elseif ctx.line_indent == "" and text:sub(1, 1) == "\n" then
+          text = text:sub(2)
+        elseif ctx.line_indent ~= "" and text:sub(1, #ctx.line_indent) == ctx.line_indent then
+          text = text:sub(#ctx.line_indent + 1)
+        end
+      end
+      text = M.dedupe_suffix(text, ctx.suffix or "", {
+        check_balance = true,
+        lang = ctx.lang,
+        initial_stack = {},
+      })
+      text = rtrim(text)
+      return text, info
+    end
+    local nl = text:find("\n", 1, true)
+    if nl then
+      text = text:sub(1, nl - 1)
+      info.line_cut = true
+    end
+    if ctx.line_indent and ctx.line_indent ~= "" and text:sub(1, #ctx.line_indent) == ctx.line_indent then
+      text = text:sub(#ctx.line_indent + 1)
+    end
+    text = rtrim(text)
+    text = M.dedupe_suffix(text, ctx.suffix or "", {
+      check_balance = true,
+      lang = ctx.lang,
+      initial_stack = {},
+    })
+    return text, info
+  end
+
+  if ctx.balanced_multiline then
+    local bc = delim.check_balanced_cut(text, {
+      lang = ctx.lang,
+      initial_stack = ctx.initial_stack,
+      max_lines = ctx.balanced_max_lines,
+    })
+    if bc.stop and bc.balanced and bc.cut ~= nil then
+      text = text:sub(1, bc.cut)
+      info.balanced_cut = bc.reason
+    end
+    if ctx.blank_line_indent then
+      local aligned, dedented = M.align_blank_indent(text, ctx.blank_line_indent)
+      if dedented then
+        info.dedented_stop = true
+        return "", info
+      end
+      text = aligned
+    end
+    if bc.balanced then
+      text = M.dedupe_suffix(text, ctx.suffix or "", {
+        check_balance = true,
+        lang = ctx.lang,
+        initial_stack = ctx.initial_stack,
+      })
+    end
+    -- Option 1 fallback: if still unbalanced (exceeded max_lines, hit n_predict, or EOS mid-block)
+    if text:match("%S") and not delim.is_balanced(text, ctx.lang, ctx.initial_stack) then
+      if ctx.balanced_auto_close ~= false then
+        local closed, cbyte = delim.auto_close(text, {
+          lang = ctx.lang,
+          initial_stack = ctx.initial_stack,
+          line_prefix = ctx.line_prefix,
+          indent_step = ctx.indent_step,
+        })
+        text = closed
+        info.cursor_byte = cbyte
+        info.auto_closed = true
+      end
+    end
+    if not info.auto_closed then
+      if (ctx.suffix or ""):match("^%s*\n") or (ctx.suffix or ""):match("^%s*$") then
+        text = rtrim(text)
+      end
+    end
+    return text, info
+  end
 
   if ctx.single_line then
     local nl = text:find("\n", 1, true)
@@ -163,7 +303,32 @@ function M.run(raw, ctx)
       text = text:sub(1, nl - 1)
       info.line_cut = true
     end
-    text = M.dedupe_suffix(text, ctx.suffix or "")
+    if ctx.blank_line_indent then
+      local aligned, dedented = M.align_blank_indent(text, ctx.blank_line_indent)
+      if dedented then
+        info.dedented_stop = true
+        return "", info
+      end
+      text = aligned
+    end
+    text = M.dedupe_suffix(text, ctx.suffix or "", {
+      check_balance = ctx.balanced_auto_close == true,
+      lang = ctx.lang,
+      initial_stack = ctx.initial_stack,
+    })
+    if ctx.balanced_auto_close == true and text:match("%S")
+        and not delim.is_balanced(text, ctx.lang, ctx.initial_stack) then
+      local closed, cbyte = delim.auto_close(text, {
+        lang = ctx.lang,
+        initial_stack = ctx.initial_stack,
+        line_prefix = ctx.line_prefix,
+        indent_step = ctx.indent_step,
+      })
+      text = closed
+      info.cursor_byte = cbyte
+      info.auto_closed = true
+      return text, info
+    end
     if (ctx.suffix or ""):match("^%s*\n") or (ctx.suffix or ""):match("^%s*$") then
       text = rtrim(text)
     end

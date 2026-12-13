@@ -242,9 +242,23 @@ function M.collect(ctx, row, col, rel_path, b, opts)
       start_row = math.max(0, cut_row - (opts.window_before or 64))
       kind = "window"
     end
+  elseif opts.anchor == "discrete" then
+    -- Discrete step-32 anchor for non-Rust languages so prompt prefixes stay KV-cache stable.
+    start_row = M.pick_anchor(ctx, 0, cut_row, cut_col, b.l3_prefix, b.anchor_step)
+    kind = "discrete"
   else
-    start_row, kind = M.choose_start(ctx, info, cut_row, cut_col, b)
-    start_row = M.pick_anchor(ctx, start_row, cut_row, cut_col, b.l3_prefix, b.anchor_step)
+    -- Start from top of file so preceding functions/types/consts in the same file are visible.
+    -- Only fall back to enclosing fn/impl anchor if the file prefix exceeds l3_prefix and would
+    -- otherwise cut off the current function's own signature.
+    local file_start = M.pick_anchor(ctx, 0, cut_row, cut_col, b.l3_prefix, b.anchor_step)
+    if file_start == 0 then
+      start_row, kind = 0, "file"
+    elseif info and file_start > info.start_row then
+      start_row, kind = M.choose_start(ctx, info, cut_row, cut_col, b)
+      start_row = M.pick_anchor(ctx, start_row, cut_row, cut_col, b.l3_prefix, b.anchor_step)
+    else
+      start_row, kind = file_start, "file"
+    end
   end
   if idea and start_row > idea.start_row then
     start_row = idea.start_row
@@ -254,22 +268,158 @@ function M.collect(ctx, row, col, rel_path, b, opts)
   if idea then
     comment.rewrite_prefix_lines(pre_lines, start_row, idea, opts.comment_spec)
   end
-  local cur_before = ctx:line(cut_row):sub(1, cut_col) -- keeps indentation: NO trim
-  pre_lines[#pre_lines + 1] = cur_before
-  res.prefix = table.concat(pre_lines, "\n")
-  if cur_before:match("^[ \t]*$") then
+  local cur_before = ctx:line(cut_row):sub(1, cut_col)
+  local cur_after = ctx:line(rest_row):sub(rest_col + 1)
+  local blank_inline = (res.mode == "inline")
+    and (cur_before:match("^[ \t]+$") ~= nil)
+    and (cur_after:match("^[ \t]*$") ~= nil)
+
+  if blank_inline then
+    -- Clean line-boundary FIM: omit the blank line's trailing indent from prefix and its
+    -- empty newline from suffix so the model can naturally emit <|endoftext|> (or close
+    -- the block) when nothing more belongs here instead of being forced to hallucinate.
+    res.blank_line_indent = cur_before
     res.line_indent = cur_before
+    if #pre_lines > 0 then
+      res.prefix = table.concat(pre_lines, "\n") .. "\n"
+    else
+      res.prefix = ""
+    end
+  else
+    pre_lines[#pre_lines + 1] = cur_before -- keeps indentation for mid-line / empty_fn_body / idea_comment
+    res.prefix = table.concat(pre_lines, "\n")
+    if cur_before:match("^[ \t]*$") then
+      res.line_indent = cur_before
+    end
   end
 
+  local suf_row, suf_col = rest_row, rest_col
+  if blank_inline then
+    if rest_row + 1 < ctx:line_count() then
+      suf_row, suf_col = rest_row + 1, 0
+    else
+      suf_col = #ctx:line(rest_row)
+    end
+  end
   if opts.anchor == "window" and not idea then
-    res.suffix = M.pick_suffix(ctx, rest_row, rest_col, b.l3_suffix, opts.window_after or 20)
+    res.suffix = M.pick_suffix(ctx, suf_row, suf_col, b.l3_suffix, opts.window_after or 20)
   else
-    res.suffix = M.pick_suffix(ctx, rest_row, rest_col, b.l3_suffix, b.suffix_max_lines)
+    res.suffix = M.pick_suffix(ctx, suf_row, suf_col, b.l3_suffix, b.suffix_max_lines)
   end
   res.anchor_row = start_row
   res.anchor_kind = kind
   res.cut = { cut_row, cut_col }
   res.rest = { rest_row, rest_col }
+  return res
+end
+
+local function format_multiline_fix_hint(indent, broken_lines, msgs, lang, comment_spec)
+  local prof = require("local_fim.delim").profile(lang)
+  local label = (#msgs > 0) and ("Fix error (" .. table.concat(msgs, "; ") .. "):") or "Fix error:"
+  if prof.c_block_comment then
+    local out = { indent .. "/* " .. label }
+    for _, l in ipairs(broken_lines) do
+      out[#out + 1] = l:gsub("%*/", "* /")
+    end
+    out[#out + 1] = indent .. "*/"
+    return out
+  elseif prof.lua_long then
+    local out = { indent .. "--[[ " .. label }
+    for _, l in ipairs(broken_lines) do
+      out[#out + 1] = l:gsub("%]%]", "] ]")
+    end
+    out[#out + 1] = indent .. "]]"
+    return out
+  end
+  -- Languages without block comments (Python, Zig, Shell): collapse into one clean comment line
+  local tok = (comment_spec and comment_spec.token) or "#"
+  local parts = {}
+  for _, l in ipairs(broken_lines) do
+    local t = l:match("^%s*(.-)%s*$")
+    if t ~= "" then
+      parts[#parts + 1] = t
+    end
+  end
+  return { indent .. tok .. " " .. label .. " " .. table.concat(parts, " ") }
+end
+
+--- Collect Mask-and-Infill L3 prompt to repair a syntax error on `[fix_row, end_row]`.
+--- Masks the broken line(s) from `prefix` and places a concise comment hint above them
+--- so Qwen2.5-Coder Base regenerates the repaired code cleanly.
+--- @param opts table|nil { anchor = "ts"|"discrete"|"window", end_row = integer|nil, lang = string|nil, window_before = 64, window_after = 20, comment_spec = table|nil, diag = table|nil }
+function M.collect_fix(ctx, fix_row, col, rel_path, b, opts)
+  opts = opts or {}
+  local end_row = opts.end_row or fix_row
+  if end_row < fix_row then
+    fix_row, end_row = end_row, fix_row
+  end
+  local first_line = ctx:line(fix_row)
+  local last_line = ctx:line(end_row)
+  local indent = first_line:match("^[ \t]*") or ""
+  local raw_lines = ctx:get_lines(fix_row, end_row + 1)
+  local broken_parts = { first_line:sub(#indent + 1) }
+  for i = 2, #raw_lines do
+    broken_parts[#broken_parts + 1] = raw_lines[i]
+  end
+  local broken = table.concat(broken_parts, "\n")
+  if not broken:match("%S") then
+    return nil
+  end
+
+  local multiline_fix = (end_row > fix_row)
+  local res = {
+    mode = "syntax_fix",
+    multiline_fix = multiline_fix,
+    broken = broken,
+    line_indent = indent,
+    diag = opts.diag,
+  }
+  local fn, impl, mod = ctx:enclosing(fix_row, col)
+  local info
+  if not fn and ctx.lang == "rust" and ctx:has_error() then
+    info = M.fallback_info(ctx, fix_row, rel_path)
+  elseif fn then
+    info = ctx:fn_info(fn, impl, mod, rel_path)
+  end
+  res.info = info
+  res.inside_fn = (info ~= nil)
+
+  local start_row, kind
+  if opts.anchor == "window" then
+    start_row = math.max(0, fix_row - (opts.window_before or 64))
+    kind = "window"
+  else
+    -- Include file context from top (discrete step-32 up to l3_prefix) so top-level
+    -- functions/types/imports outside the current fn/test are visible when fixing errors.
+    start_row = M.pick_anchor(ctx, 0, fix_row, #indent, b.l3_prefix, b.anchor_step)
+    kind = "file"
+  end
+
+  local pre_lines = ctx:get_lines(start_row, fix_row)
+  local msgs = opts.diag and opts.diag.messages or {}
+  if multiline_fix then
+    local hint_lines = format_multiline_fix_hint(indent, raw_lines, msgs, opts.lang or ctx.lang, opts.comment_spec)
+    for _, hl in ipairs(hint_lines) do
+      pre_lines[#pre_lines + 1] = hl
+    end
+  else
+    local tok = (opts.comment_spec and opts.comment_spec.token) or "//"
+    local label = (#msgs > 0) and ("Fix error (" .. table.concat(msgs, "; ") .. "): ") or "Fix error: "
+    pre_lines[#pre_lines + 1] = indent .. tok .. " " .. label .. broken
+  end
+  pre_lines[#pre_lines + 1] = indent
+  res.prefix = table.concat(pre_lines, "\n")
+
+  if opts.anchor == "window" then
+    res.suffix = M.pick_suffix(ctx, end_row, #last_line, b.l3_suffix, opts.window_after or 20)
+  else
+    res.suffix = M.pick_suffix(ctx, end_row, #last_line, b.l3_suffix, b.suffix_max_lines)
+  end
+
+  res.anchor_row = start_row
+  res.anchor_kind = kind
+  res.cut = { fix_row, #indent }
+  res.rest = { end_row, #last_line }
   return res
 end
 

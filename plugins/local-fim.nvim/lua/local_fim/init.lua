@@ -116,15 +116,50 @@ local function set_keymaps()
   map(k.trigger, function()
     trigger.trigger_now()
   end, "trigger")
+  if k.fix and k.fix ~= "" then
+    vim.keymap.set({ "n", "i" }, k.fix, function()
+      trigger.fix_now()
+    end, { silent = true, desc = "local-fim: fix syntax error" })
+    vim.keymap.set("x", k.fix, function()
+      trigger.fix_visual()
+    end, { silent = true, desc = "local-fim: fix selected syntax error" })
+  end
+  -- Normal-mode accept / dismiss ONLY while a fix ghost preview is visible; pass through otherwise.
+  local function normal_expr_map(lhs, action, desc)
+    if lhs and lhs ~= "" then
+      vim.keymap.set("n", lhs, function()
+        if ghost.visible() then
+          vim.schedule(action)
+          return ""
+        end
+        return vim.keycode(lhs)
+      end, { expr = true, silent = true, desc = "local-fim: " .. desc })
+    end
+  end
+  normal_expr_map(k.accept_tab, function()
+    ghost.accept("all")
+  end, "accept fix")
+  normal_expr_map(k.accept, function()
+    ghost.accept("all")
+  end, "accept fix")
+  normal_expr_map(k.dismiss_ctrl_e, function()
+    trigger.cancel()
+    ghost.clear()
+  end, "dismiss fix")
+  normal_expr_map(k.dismiss, function()
+    trigger.cancel()
+    ghost.clear()
+  end, "dismiss fix")
 end
 
 local function fmt_status()
   local S = trigger.state
   local o = config.options
   local lines = {
-    ("local-fim: %s | url=%s | fim_order=%s | L1=%s L2=%s | single_line=%s | idea=%s | cache_reuse=%s"):format(
+    ("local-fim: %s | url=%s | fim_order=%s | L1=%s L2=%s | single_line=%s balanced=%s validate=%s | idea=%s | cache_reuse=%s"):format(
       o.enabled and "ON" or "OFF", o.url, o.fim_order, tostring(o.use_l1), tostring(o.use_l2),
-      tostring(o.single_line_non_idea), tostring(o.idea_marker), tostring(o.cache_reuse)),
+      tostring(o.single_line_non_idea), tostring(o.balanced_multiline), tostring(o.syntax_validate),
+      tostring(o.idea_marker), tostring(o.cache_reuse)),
   }
   if S.last_suppressed then
     local s = S.last_suppressed
@@ -142,8 +177,11 @@ local function fmt_status()
   local t, m = l.timings or {}, l.debug_meta or {}
   local est = m.est_tokens or {}
   local hashes = m.tier_hashes or {}
-  lines[#lines + 1] = ("last (%s): mode=%s single_line=%s stop=%s stale_dropped=%s round-trip=%.0fms"):format(
-    l.time, l.mode, tostring(m.single_line), tostring(l.stop), tostring(l.dropped_stale), l.took_ms or 0)
+  local pi = l.post_info or {}
+  local sv = l.syntax_validation or {}
+  lines[#lines + 1] = ("last (%s): mode=%s single_line=%s balanced=%s auto_closed=%s repaired=%s stop=%s stale_dropped=%s round-trip=%.0fms"):format(
+    l.time, l.mode, tostring(m.single_line), tostring(m.balanced_multiline), tostring(pi.auto_closed == true),
+    tostring(sv.repaired or false), tostring(l.stop), tostring(l.dropped_stale), l.took_ms or 0)
   lines[#lines + 1] = ("  cache_n=%s prompt_n=%s prompt_ms=%.1f predicted_n=%s tok/s=%.1f"):format(
     tostring(t.cache_n), tostring(t.prompt_n), t.prompt_ms or 0, tostring(t.predicted_n), t.predicted_per_second or 0)
   lines[#lines + 1] = ("  est_tokens: L0=%s L1=%s L2=%s L3pre=%s L3suf=%s total=%s"):format(
@@ -191,6 +229,15 @@ function M.toggle()
   vim.notify("local-fim " .. (o.enabled and "enabled" or "disabled"))
 end
 
+function M.fix(range_start, range_end)
+  local mp = vim.api.nvim_get_mode().mode:sub(1, 1)
+  if range_start == nil and (mp == "v" or mp == "V" or mp == "\22") then
+    trigger.fix_visual()
+  else
+    trigger.fix_now(range_start, range_end)
+  end
+end
+
 function M.setup(opts)
   config.setup(opts)
   ghost.setup_highlights()
@@ -210,6 +257,14 @@ function M.setup(opts)
   vim.api.nvim_create_user_command("LocalFimTrigger", function()
     trigger.trigger_now()
   end, {})
+  pcall(vim.api.nvim_del_user_command, "LocalFimFix")
+  vim.api.nvim_create_user_command("LocalFimFix", function(cmd)
+    if cmd.range == 2 then
+      trigger.fix_now(cmd.line1 - 1, cmd.line2 - 1)
+    else
+      trigger.fix_now()
+    end
+  end, { range = true })
 end
 
 return M

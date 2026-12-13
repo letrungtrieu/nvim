@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Tiny fake llama-server for plugin tests.  Records every request to <log> (JSON lines) and
-answers after FAKE_DELAY seconds with the content of FAKE_REPLY (file path) -- or echoes."""
+answers after FAKE_DELAY seconds with the content of FAKE_REPLY (file path) -- or echoes.
+Supports both non-streaming JSON and SSE streaming (`stream: true`)."""
 import json
 import os
+import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +12,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 LOG = os.environ.get("FAKE_LOG", "/tmp/lf/fake_log.jsonl")
 REPLY = os.environ.get("FAKE_REPLY", "/tmp/lf/fake_reply.txt")
 DELAY = float(os.environ.get("FAKE_DELAY", "0.05"))
+CHUNK_DELAY = float(os.environ.get("FAKE_CHUNK_DELAY", "0.005"))
+
+
+def split_tokens(s: str):
+    """Split text into small token-like pieces, keeping newlines and punctuation distinct."""
+    parts = re.findall(r"\n|[ \t]+|[A-Za-z0-9_]+|.", s)
+    return parts if parts else [""]
 
 
 class H(BaseHTTPRequestHandler):
@@ -26,9 +35,39 @@ class H(BaseHTTPRequestHandler):
             content = open(REPLY).read()
         except FileNotFoundError:
             content = "ok"
+        timings = {
+            "cache_n": 100, "prompt_n": 20, "prompt_ms": 12.5,
+            "predicted_n": 8, "predicted_per_second": 95.0,
+        }
+        if body.get("stream"):
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                toks = split_tokens(content)
+                for idx, tok in enumerate(toks, 1):
+                    ev = {
+                        "index": 0, "content": tok, "stop": False,
+                        "tokens_predicted": idx, "tokens_evaluated": 20,
+                    }
+                    self.wfile.write(("data: " + json.dumps(ev) + "\n\n").encode())
+                    self.wfile.flush()
+                    if CHUNK_DELAY > 0:
+                        time.sleep(CHUNK_DELAY)
+                final_ev = {
+                    "index": 0, "content": "", "stop": True, "stop_type": "eos",
+                    "tokens_predicted": len(toks), "tokens_evaluated": 20,
+                    "timings": timings,
+                }
+                self.wfile.write(("data: " + json.dumps(final_ev) + "\n\n").encode())
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+
         out = json.dumps({
-            "content": content, "stop_type": "eos",
-            "timings": {"cache_n": 100, "prompt_n": 20, "prompt_ms": 12.5, "predicted_n": 8, "predicted_per_second": 95.0},
+            "content": content, "stop_type": "eos", "timings": timings,
         }).encode()
         try:
             self.send_response(200)

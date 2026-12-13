@@ -79,7 +79,7 @@ local function render(items)
 end
 
 --- @param snap table { repo_name, current_path, l1 = {}, l2 = {}, prefix, suffix, mode }
---- @param cfg  table { fim_order, budgets, use_l1, use_l2, n_predict_inline, n_predict_empty, n_predict_idea, single_line_non_idea, cache_reuse }
+--- @param cfg  table { fim_order, budgets, use_l1, use_l2, n_predict_inline, n_predict_balanced, n_predict_fix, n_predict_empty, n_predict_idea, single_line_non_idea, balanced_multiline, cache_reuse }
 function M.build(snap, cfg)
   local b = cfg.budgets
   local debug = { dropped = {} }
@@ -149,10 +149,26 @@ function M.build(snap, cfg)
 
   local prompt = l0 .. l1 .. l2 .. l3
 
-  local single_line = (cfg.single_line_non_idea == true) and (snap.mode ~= "idea_comment")
+  local single_line, balanced_multiline
+  if snap.mode == "syntax_fix" then
+    single_line = not (snap.multiline_fix == true)
+    balanced_multiline = false
+  elseif snap.mode == "idea_comment" then
+    single_line = false
+    balanced_multiline = false
+  else
+    local non_idea_cap = (cfg.single_line_non_idea == true)
+    balanced_multiline = non_idea_cap and (cfg.balanced_multiline == true)
+    single_line = non_idea_cap and not balanced_multiline
+  end
+
   local n_predict
   if snap.mode == "idea_comment" then
     n_predict = cfg.n_predict_idea or 384
+  elseif snap.mode == "syntax_fix" then
+    n_predict = (snap.multiline_fix == true) and (cfg.n_predict_fix_multi or 256) or (cfg.n_predict_fix or 128)
+  elseif balanced_multiline then
+    n_predict = cfg.n_predict_balanced or 192
   elseif not single_line and snap.mode == "empty_fn_body" then
     n_predict = cfg.n_predict_empty or 320
   else
@@ -193,6 +209,7 @@ function M.build(snap, cfg)
   }
   debug.mode = snap.mode
   debug.single_line = single_line
+  debug.balanced_multiline = balanced_multiline
   debug.fim_order = cfg.fim_order
   debug.bytes = #prompt
   debug.tier_bytes = { l0 = #l0, l1 = #l1, l2 = #l2 }
