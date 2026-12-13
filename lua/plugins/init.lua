@@ -7,6 +7,39 @@ return {
 
   -- These are some examples, uncomment them if you want to see them work!
   {
+    "mason-org/mason.nvim",
+    lazy = false,
+    opts = function()
+      return require "nvchad.configs.mason"
+    end,
+    config = function(_, opts)
+      require("mason").setup(opts)
+
+      local ensure_installed = {
+        "vtsls",
+        "prettier",
+        "tree-sitter-cli",
+      }
+
+      local mr = require "mason-registry"
+      local missing = vim.tbl_filter(function(pkg_name)
+        return not mr.is_installed(pkg_name)
+      end, ensure_installed)
+
+      if #missing > 0 then
+        mr.refresh(function()
+          for _, pkg_name in ipairs(missing) do
+            local ok, pkg = pcall(mr.get_package, pkg_name)
+            if ok and not pkg:is_installed() then
+              pkg:install()
+            end
+          end
+        end)
+      end
+    end,
+  },
+
+  {
     "neovim/nvim-lspconfig",
     config = function()
       require "configs.lspconfig"
@@ -86,9 +119,13 @@ return {
         "zig",
         "markdown",
         "markdown_inline",
+        "typescript",
+        "javascript",
+        "tsx",
+        "json",
       },
     },
-    config = function(plugin)
+    config = function(plugin, opts)
       -- nvim-treesitter `main` stores queries under `runtime/queries/`;
       -- append it to rtp so highlights work across machines without manual :TSInstall!
       vim.opt.rtp:append(plugin.dir .. "/runtime")
@@ -96,6 +133,27 @@ return {
       pcall(function()
         dofile(vim.g.base46_cache .. "syntax")
         dofile(vim.g.base46_cache .. "treesitter")
+      end)
+
+      -- Auto-install missing parsers declared in opts.ensure_installed (nvim-treesitter `main` API)
+      vim.schedule(function()
+        if vim.fn.executable "tree-sitter" ~= 1 then
+          return
+        end
+        local ok, ts = pcall(require, "nvim-treesitter")
+        if not ok or type(ts.install) ~= "function" then
+          return
+        end
+        local installed = {}
+        for _, lang in ipairs(ts.get_installed()) do
+          installed[lang] = true
+        end
+        local missing = vim.tbl_filter(function(lang)
+          return not installed[lang]
+        end, opts.ensure_installed or {})
+        if #missing > 0 then
+          ts.install(missing)
+        end
       end)
     end,
   },

@@ -43,7 +43,31 @@ vim.api.nvim_create_autocmd("LspAttach", {
   end,
 })
 
--- Register and activate required language servers: gopls for Go, zls for Zig
-local configured_language_servers = { "gopls", "zls" }
+-- Custom configuration for vtsls (TypeScript / JavaScript / Node.js)
+vim.lsp.config("vtsls", {
+  settings = {
+    typescript = {
+      inlayHints = {
+        parameterNames = { enabled = "literals" },
+        parameterTypes = { enabled = true },
+        variableTypes = { enabled = false },
+        propertyDeclarationTypes = { enabled = true },
+        functionLikeReturnTypes = { enabled = true },
+      },
+    },
+    javascript = {
+      inlayHints = {
+        parameterNames = { enabled = "literals" },
+        parameterTypes = { enabled = true },
+        variableTypes = { enabled = false },
+        propertyDeclarationTypes = { enabled = true },
+        functionLikeReturnTypes = { enabled = true },
+      },
+    },
+  },
+})
+
+-- Register and activate required language servers: gopls for Go, zls for Zig, vtsls for TS/JS
+local configured_language_servers = { "gopls", "zls", "vtsls" }
 vim.lsp.enable(configured_language_servers)
 

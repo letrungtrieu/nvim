@@ -6,6 +6,11 @@ local options = {
     go = { "goimports", "gofumpt" },
     -- Utilize official zig fmt via zigfmt for canonical source formatting
     zig = { "zigfmt" },
+    javascript = { "prettier" },
+    javascriptreact = { "prettier" },
+    typescript = { "prettier" },
+    typescriptreact = { "prettier" },
+    json = { "prettier" },
   },
 
 

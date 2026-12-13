@@ -40,6 +40,31 @@ if vim.treesitter and vim.treesitter.start then
   end
 end
 
+-- Neovim 0.13 deprecated vim.lsp.util.stylize_markdown (scheduled for removal in 0.14),
+-- but nvim-cmp's docs_view still calls it. Replace it with Neovim 0.13's native
+-- _normalize_markdown + Treesitter markdown rendering so nvim-cmp stays compatible.
+if vim.lsp and vim.lsp.util then
+  ---@diagnostic disable-next-line: duplicate-set-field
+  vim.lsp.util.stylize_markdown = function(bufnr, contents, opts)
+    opts = opts or {}
+    local lines = type(contents) == "string" and vim.split(contents, "\n", { plain = true }) or (contents or {})
+
+    if vim.lsp.util._normalize_markdown and vim.lsp.util._make_floating_popup_size then
+      local width = vim.lsp.util._make_floating_popup_size(lines, opts)
+      lines = vim.lsp.util._normalize_markdown(lines, { width = width })
+    else
+      lines = vim.split(table.concat(lines, "\n"), "\n", { trimempty = true })
+    end
+
+    vim.bo[bufnr].modifiable = true
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+    vim.bo[bufnr].filetype = "markdown"
+    vim.treesitter.start(bufnr, "markdown")
+
+    return lines
+  end
+end
+
 vim.g.base46_cache = vim.fn.stdpath "data" .. "/base46/"
 
 
