@@ -11,16 +11,110 @@ local M = {}
 
 function M.cut_stops(text)
   local cut
-  for _, s in ipairs(builder.STOP) do
-    local i = text:find(s, 1, true)
-    if i and (not cut or i < cut) then
-      cut = i
+  for _, list in ipairs({ builder.STOP, builder.CHAT_STOP }) do
+    for _, s in ipairs(list) do
+      local i = text:find(s, 1, true)
+      if i and (not cut or i < cut) then
+        cut = i
+      end
     end
   end
   if cut then
     return text:sub(1, cut - 1), true
   end
   return text, false
+end
+
+local function strip_fences(text)
+  local body = text:match("^%s*```[%w_%-]*\n(.-)\n?```%s*$")
+  if body then
+    return body
+  end
+  return text
+end
+
+local function trim_nl_edges(s)
+  return (s:gsub("^[\r\n]+", ""):gsub("[\r\n]+$", ""))
+end
+
+--- Strip `<think>...</think>` reasoning blocks (and orphan `...</think>` or unclosed `<think>...`)
+--- from raw model output so thinking text never leaks into ghost text or the buffer.
+--- Returns `code_text, thinking_text, unclosed`.
+function M.strip_thinking(text, expecting_thinking)
+  text = text or ""
+  local thoughts = {}
+  local saw_close = false
+  local out = text
+
+  -- 1. Handle orphan closing `</think>` before any `<think>` (e.g. prompt opened `<think>`,
+  --    or server emitted reasoning followed by `</think>` without an opening tag).
+  local first_open = out:find("<think>", 1, true)
+  local first_close, first_close_end = out:find("</think>", 1, true)
+  if first_close and (not first_open or first_close < first_open) then
+    local t = trim_nl_edges(out:sub(1, first_close - 1))
+    if t ~= "" then
+      thoughts[#thoughts + 1] = t
+    end
+    out = out:sub(first_close_end + 1):gsub("^\r?\n+", "", 1)
+    saw_close = true
+  end
+
+  -- 2. Strip any complete `<think>...</think>` blocks (and guard unclosed `<think>`).
+  while true do
+    local os, oe = out:find("<think>", 1, true)
+    if not os then
+      break
+    end
+    local cs, ce = out:find("</think>", oe + 1, true)
+    if not cs then
+      local t = trim_nl_edges(out:sub(oe + 1))
+      if t ~= "" then
+        thoughts[#thoughts + 1] = t
+      end
+      local before = out:sub(1, os - 1)
+      if not before:match("%S") then
+        before = ""
+      end
+      return before, table.concat(thoughts, "\n"), true
+    end
+    local t = trim_nl_edges(out:sub(oe + 1, cs - 1))
+    if t ~= "" then
+      thoughts[#thoughts + 1] = t
+    end
+    local before = out:sub(1, os - 1)
+    local after = out:sub(ce + 1):gsub("^\r?\n+", "", 1)
+    if before == "" or not before:match("%S") then
+      out = after
+    else
+      out = before .. after
+    end
+    saw_close = true
+  end
+
+  -- 3. Drop any remaining stray `</think>`.
+  while true do
+    local cs, ce = out:find("</think>", 1, true)
+    if not cs then
+      break
+    end
+    local t = trim_nl_edges(out:sub(1, cs - 1))
+    if t ~= "" then
+      thoughts[#thoughts + 1] = t
+    end
+    out = out:sub(ce + 1):gsub("^\r?\n+", "", 1)
+    saw_close = true
+  end
+
+  -- 4. If the prompt opened `<think>` itself and no `</think>` ever arrived, suppress everything.
+  if expecting_thinking and not saw_close then
+    local t = trim_nl_edges(out)
+    if t ~= "" then
+      thoughts[#thoughts + 1] = t
+    end
+    return "", table.concat(thoughts, "\n"), true
+  end
+
+  return out, table.concat(thoughts, "\n"), false
 end
 
 --- Scan Rust-ish source starting at depth `depth` (inside an already-open `{`).
@@ -208,10 +302,35 @@ function M.dedupe_suffix(text, suffix, opts)
 end
 
 --- @param raw string
---- @param ctx table { mode, suffix, single_line, balanced_multiline, balanced_max_lines, balanced_auto_close, lang, initial_stack, line_prefix, indent_step, inside_fn, line_indent }
+--- @param ctx table { mode, suffix, single_line, balanced_multiline, balanced_max_lines, balanced_auto_close, lang, initial_stack, line_prefix, indent_step, inside_fn, line_indent, thinking, thinking_separated, reasoning, stop_type }
 function M.run(raw, ctx)
-  local text, stopped = M.cut_stops(raw or "")
-  local info = { stopped = stopped }
+  local info = {}
+  local src = raw or ""
+  if ctx.thinking or ctx.prompt_format == "qwen_chat"
+      or src:find("<think>", 1, true) or src:find("</think>", 1, true) then
+    local expecting = (ctx.thinking == true) and not (ctx.thinking_separated == true)
+    local stripped, inline_thought, unclosed = M.strip_thinking(src, expecting)
+    src = stripped
+    local parts = {}
+    if type(ctx.reasoning) == "string" and ctx.reasoning ~= "" then
+      parts[#parts + 1] = ctx.reasoning
+    end
+    if inline_thought ~= "" then
+      parts[#parts + 1] = inline_thought
+    end
+    if #parts > 0 then
+      info.thinking = table.concat(parts, "\n")
+    end
+    if unclosed or (ctx.thinking == true and src == "" and info.thinking and ctx.stop_type == "length") then
+      info.thinking_unclosed = true
+    end
+  end
+
+  local text, stopped = M.cut_stops(src)
+  if ctx.prompt_format == "qwen_chat" then
+    text = strip_fences(text)
+  end
+  info.stopped = stopped
 
   if ctx.mode == "syntax_fix" then
     if ctx.multiline_fix then

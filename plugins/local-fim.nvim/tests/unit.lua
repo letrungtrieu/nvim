@@ -373,6 +373,26 @@ do
   eq("blank line multiline preserves inner line indentation", r_ml, "if x > 0 {\n        foo();\n    }")
 end
 
+-- qwen_chat prompt format (for Qwen4-35B-A3B Instruct) --------------------------------------
+do
+  local ccfg = vim.tbl_deep_extend("force", vim.deepcopy(defaults), { prompt_format = "qwen_chat", use_l1 = false, use_l2 = false })
+  local co = builder.build({
+    repo_name = "r", current_path = "src/lib.rs", prefix = "let s = calc_", suffix = "\n}\n", mode = "inline", l1 = {}, l2 = {},
+  }, ccfg)
+  eq("qwen_chat uses <prefix>/<suffix> tags", co.prompt:find("<prefix>let s = calc_</prefix>", 1, true) ~= nil, true)
+  eq("qwen_chat disables thinking via <think></think>", co.prompt:sub(-25), "assistant\n<think></think>")
+  eq("qwen_chat stop includes <END>", co.params.stop[3], "<END>")
+  eq("qwen_chat post cuts <END> and strips fences", post.run("```rust\nscore(uid, w, true);\n```<END>", {
+    mode = "inline", balanced_multiline = true, prompt_format = "qwen_chat", suffix = "\n}\n", lang = "rust",
+  }), "score(uid, w, true);")
+  local cf = builder.build({
+    repo_name = "r", current_path = "src/lib.rs", prefix = "", suffix = "", mode = "syntax_fix",
+    fix_meta = { broken = "let x = foo(1, 2;", messages = { "missing `)`" }, before = "fn main() {", after = "}" },
+    l1 = {}, l2 = {},
+  }, ccfg)
+  eq("qwen_chat syntax_fix prompt includes error & broken code", cf.prompt:find("Error: missing `)`", 1, true) ~= nil and cf.prompt:find("Broken code:\nlet x = foo(1, 2;", 1, true) ~= nil, true)
+end
+
 -- comment & idea detection -----------------------------------------------------------------
 local rs_spec = comment.spec("// %s", "rust", "@")
 local py_spec = comment.spec("# %s", "python", "@")
@@ -550,6 +570,103 @@ for i = 1, 20 do
 end
 local o5 = builder.build({ repo_name = "r", current_path = "a.rs", prefix = "", suffix = "", mode = "inline", l1 = huge, l2 = {} }, cfg)
 eq("L1 cap respected", o5.debug_meta.est_tokens.l1 <= 1200, true)
+
+-- qwen_chat + enable_thinking builder & strip_thinking tests --------------------------------
+local think_cfg = vim.tbl_deep_extend("force", vim.deepcopy(defaults), {
+  prompt_format = "qwen_chat",
+  enable_thinking = true,
+  reasoning_effort = "low",
+  thinking_budget = 512,
+})
+local to1 = builder.build(snap, think_cfg)
+eq("thinking uses chat endpoint", to1.endpoint, "chat")
+eq("thinking builds messages array", type(to1.messages) == "table" and #to1.messages, 2)
+eq("thinking role system+user", to1.messages[1].role .. ":" .. to1.messages[2].role, "system:user")
+eq("thinking passes reasoning_effort", to1.params.reasoning_effort, "low")
+eq("thinking boosts max_tokens", to1.params.max_tokens, 192 + 512)
+eq("thinking omits server-side stop", to1.params.stop, nil)
+eq("thinking debug flag", to1.debug_meta.thinking, true)
+
+local to_fix = builder.build({
+  repo_name = "r", current_path = "src/lib.rs", prefix = "", suffix = "\n}", mode = "syntax_fix",
+  fix_meta = { before = "fn t() {", after = "}", broken = "let status = 1;", messages = { "E0384" } },
+  l1 = {}, l2 = {},
+}, think_cfg)
+eq("thinking fix uses chat endpoint", to_fix.endpoint, "chat")
+eq("thinking fix omits newline stop on server", to_fix.params.stop, nil)
+eq("thinking fix single_line debug flag", to_fix.debug_meta.single_line, true)
+eq("thinking fix boosts max_tokens", to_fix.params.max_tokens, 128 + 512)
+
+-- strip_thinking unit cases
+local c1, t1, u1 = post.strip_thinking("<think>\nneed calc_score\n</think>\nscore(uid, w, true);", false)
+eq("strip_thinking full tag code", c1, "score(uid, w, true);")
+eq("strip_thinking full tag thought", t1, "need calc_score")
+eq("strip_thinking full tag closed", u1, false)
+
+local c2, t2, u2 = post.strip_thinking("<think>indent check</think>\n\n    let x = 1;", false)
+eq("strip_thinking preserves leading spaces after newline", c2, "    let x = 1;")
+eq("strip_thinking thought 2", t2, "indent check")
+eq("strip_thinking closed 2", u2, false)
+
+local c3, t3, u3 = post.strip_thinking("Thinking Process:\nstep 1\n</think>score(uid, w, true);", false)
+eq("strip_thinking orphan close tag code", c3, "score(uid, w, true);")
+eq("strip_thinking orphan close tag thought", t3, "Thinking Process:\nstep 1")
+eq("strip_thinking orphan close closed", u3, false)
+
+local c4, t4, u4 = post.strip_thinking("<think>still reasoning about args...", false)
+eq("strip_thinking unclosed suppresses code", c4, "")
+eq("strip_thinking unclosed captures thought", t4, "still reasoning about args...")
+eq("strip_thinking unclosed flag", u4, true)
+
+local c5, t5, u5 = post.strip_thinking("raw prompt-opened thought without close", true)
+eq("strip_thinking expecting without close suppresses code", c5, "")
+eq("strip_thinking expecting captures thought", t5, "raw prompt-opened thought without close")
+eq("strip_thinking expecting unclosed flag", u5, true)
+
+local c6, t6, u6 = post.strip_thinking("<think></think>ok()", false)
+eq("strip_thinking empty think block", c6, "ok()")
+eq("strip_thinking empty thought text", t6, "")
+eq("strip_thinking empty closed", u6, false)
+
+local pr1, pi1 = post.run("score(uid, w, true);", {
+  mode = "inline", prompt_format = "qwen_chat", thinking = true, thinking_separated = true,
+  reasoning = "call calc_score", stop_type = "stop", suffix = "\n}", balanced_multiline = true, lang = "rust",
+})
+eq("post.run separated thinking keeps clean code", pr1, "score(uid, w, true);")
+eq("post.run separated thinking records reasoning", pi1.thinking, "call calc_score")
+eq("post.run separated thinking not unclosed", pi1.thinking_unclosed, nil)
+
+local pr2, pi2 = post.run("", {
+  mode = "inline", prompt_format = "qwen_chat", thinking = true, thinking_separated = true,
+  reasoning = "still thinking...", stop_type = "length", suffix = "\n}", balanced_multiline = true, lang = "rust",
+})
+eq("post.run truncated thinking outputs empty", pr2, "")
+eq("post.run truncated thinking records reasoning", pi2.thinking, "still thinking...")
+eq("post.run truncated thinking flags unclosed", pi2.thinking_unclosed, true)
+
+-- LLAMA_SERVER_URL env var & URL normalization/resolution -----------------------------------
+local config_mod = require("local_fim.config")
+local client_mod = require("local_fim.client")
+local saved_env_url = vim.env.LLAMA_SERVER_URL
+
+vim.env.LLAMA_SERVER_URL = nil
+eq("default_url fallback when unset", config_mod.setup({}).url, "http://127.0.0.1:8012/completion")
+vim.env.LLAMA_SERVER_URL = "   "
+eq("default_url fallback when blank", config_mod.setup({}).url, "http://127.0.0.1:8012/completion")
+vim.env.LLAMA_SERVER_URL = "http://10.0.0.5:8012/"
+eq("setup reads LLAMA_SERVER_URL", config_mod.setup({}).url, "http://10.0.0.5:8012")
+eq("explicit url overrides LLAMA_SERVER_URL", config_mod.setup({ url = "http://127.0.0.1:8099/completion" }).url, "http://127.0.0.1:8099/completion")
+vim.env.LLAMA_SERVER_URL = "192.168.1.20:8012"
+eq("host:port without scheme gets http://", config_mod.setup({}).url, "http://192.168.1.20:8012")
+vim.env.LLAMA_SERVER_URL = saved_env_url
+
+eq("resolve base URL -> chat", client_mod.resolve_url("http://10.0.0.5:8012", true), "http://10.0.0.5:8012/v1/chat/completions")
+eq("resolve base URL -> completion", client_mod.resolve_url("http://10.0.0.5:8012", false), "http://10.0.0.5:8012/completion")
+eq("resolve /completion -> chat", client_mod.resolve_url("http://10.0.0.5:8012/completion", true), "http://10.0.0.5:8012/v1/chat/completions")
+eq("resolve /v1/chat/completions -> completion", client_mod.resolve_url("http://10.0.0.5:8012/v1/chat/completions", false), "http://10.0.0.5:8012/completion")
+eq("resolve /v1 -> chat without double /v1", client_mod.resolve_url("http://10.0.0.5:8012/v1", true), "http://10.0.0.5:8012/v1/chat/completions")
+eq("resolve https subpath -> chat", client_mod.resolve_url("https://gpu.ts.net/llama/", true), "https://gpu.ts.net/llama/v1/chat/completions")
+eq("resolve bare host:port -> chat", client_mod.resolve_url("192.168.1.20:8012", true), "http://192.168.1.20:8012/v1/chat/completions")
 
 print(("passes=%d fails=%d"):format(passes, fails))
 os.exit(fails == 0 and 0 or 1)

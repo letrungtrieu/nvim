@@ -375,7 +375,82 @@ check("dedented block-close early-stopped SSE stream", trigger.state.last and tr
 vim.api.nvim_input("<Esc>")
 wait(50)
 
--- 14. cancellation: leaving insert mode kills the in-flight curl, response is dropped ------
+-- 14. Qwen4 thinking mode (/v1/chat/completions): filter reasoning before ghost & apply ----
+local cfg_opts = require("local_fim.config").options
+cfg_opts.prompt_format = "qwen_chat"
+cfg_opts.enable_thinking = true
+cfg_opts.reasoning_effort = "low"
+
+-- 14a. Native separated reasoning_content (with newlines/braces inside thought) + balanced SSE cut
+vim.cmd("buffer " .. buf)
+vim.api.nvim_buf_set_lines(buf, 12, 17, false, {
+  "fn main() {",
+  "    let s = calc_",
+  "    println!(\"{}\", s);",
+  "}",
+})
+reply("REASON:::Step 1: check suffix }\nStep 2: call calc_score\n:::CONTENT:::score(uid, w, true);\nlet extra = 1;\n")
+trigger.state.last = nil
+vim.api.nvim_win_set_cursor(0, { 14, 17 })
+vim.api.nvim_input("A")
+wait(1500, function() return ghost.visible() end)
+check("thinking separated: ghost visible", ghost.visible())
+check("thinking separated: ghost has only filtered code", ghost.get() and ghost.get().text == "score(uid, w, true);", ghost.get() and ghost.get().text)
+check("thinking separated: reasoning recorded for debug", trigger.state.last and trigger.state.last.post_info and trigger.state.last.post_info.thinking:find("Step 1", 1, true) ~= nil)
+local chat_log = vim.fn.readfile("/tmp/lf/fake_log.jsonl")
+local last_chat_entry = vim.json.decode(chat_log[#chat_log])
+check("thinking separated: hits /v1/chat/completions", last_chat_entry.path == "/v1/chat/completions", last_chat_entry.path)
+check("thinking separated: sends reasoning_effort=low", last_chat_entry.body.reasoning_effort == "low", last_chat_entry.body.reasoning_effort)
+vim.api.nvim_input("<Tab>")
+wait(80)
+check("thinking separated: accepted buffer contains no thinking", vim.api.nvim_buf_get_lines(buf, 13, 14, false)[1] == "    let s = calc_score(uid, w, true);", vim.api.nvim_buf_get_lines(buf, 13, 14, false)[1])
+vim.api.nvim_input("<Esc>")
+wait(50)
+
+-- 14b. Defense-in-depth: inline <think>...</think> inside delta.content is stripped cleanly
+vim.api.nvim_buf_set_lines(buf, 13, 14, false, { "    let s = calc_" })
+reply("<think>\nnewline inside think\n}\n</think>\nscore(uid, w, false);\nlet unused = 2;\n")
+vim.api.nvim_win_set_cursor(0, { 14, 17 })
+vim.api.nvim_input("A")
+wait(1500, function() return ghost.visible() end)
+check("thinking inline tag: ghost has only code", ghost.get() and ghost.get().text == "score(uid, w, false);", ghost.get() and ghost.get().text)
+vim.api.nvim_input("<Esc>")
+wait(50)
+
+-- 14c. Unclosed / truncated thinking never leaks into ghost text or buffer
+vim.api.nvim_buf_set_lines(buf, 13, 14, false, { "    let s = calc_" })
+reply("REASON:::still thinking when max_tokens ran out...")
+trigger.state.last = nil
+vim.api.nvim_win_set_cursor(0, { 14, 17 })
+vim.api.nvim_input("A")
+wait(1500, function() return trigger.state.last ~= nil end)
+check("thinking truncated: no ghost leaked", not ghost.visible())
+check("thinking truncated: marked unclosed", trigger.state.last and trigger.state.last.post_info and trigger.state.last.post_info.thinking_unclosed == true)
+vim.api.nvim_input("<Esc>")
+wait(50)
+
+-- 14d. Single-line <M-f> fix with thinking ON streams SSE and stops on first content newline
+vim.api.nvim_buf_set_lines(buf, 12, 16, false, {
+  "fn main() {",
+  "    let status = 1;",
+  "    status = 2;",
+  "}",
+})
+reply("REASON:::Error E0384\nMake status mutable.\n:::CONTENT:::let mut status = 1;\nextra_line();")
+trigger.state.last = nil
+vim.api.nvim_win_set_cursor(0, { 14, 4 })
+vim.api.nvim_input("<M-f>")
+wait(1500, function() return ghost.visible() end)
+check("thinking fix: ghost visible", ghost.visible())
+check("thinking fix: single-line filtered code", ghost.get() and ghost.get().text == "let mut status = 1;", ghost.get() and ghost.get().text)
+vim.api.nvim_input("<Tab>")
+wait(80)
+check("thinking fix: applied cleanly without reasoning", vim.api.nvim_buf_get_lines(buf, 13, 14, false)[1] == "    let mut status = 1;", vim.api.nvim_buf_get_lines(buf, 13, 14, false)[1])
+
+cfg_opts.prompt_format = "qwen_fim"
+cfg_opts.enable_thinking = false
+
+-- 15. cancellation: leaving insert mode kills the in-flight curl, response is dropped ------
 vim.cmd("buffer " .. buf)
 vim.api.nvim_buf_set_lines(buf, 14, 17, false, { "    " })
 vim.api.nvim_win_set_cursor(0, { 15, 4 })

@@ -1,4 +1,5 @@
 local config = require("local_fim.config")
+local client = require("local_fim.client")
 local ghost = require("local_fim.ghost")
 local trigger = require("local_fim.trigger")
 
@@ -155,9 +156,12 @@ end
 local function fmt_status()
   local S = trigger.state
   local o = config.options
+  local is_chat = (o.prompt_format == "qwen_chat" and o.enable_thinking == true)
+  local think_str = is_chat and tostring(o.reasoning_effort or "low") or "false"
+  local eff_url = client.resolve_url(o.url, is_chat)
   local lines = {
-    ("local-fim: %s | url=%s | fim_order=%s | L1=%s L2=%s | single_line=%s balanced=%s validate=%s | idea=%s | cache_reuse=%s"):format(
-      o.enabled and "ON" or "OFF", o.url, o.fim_order, tostring(o.use_l1), tostring(o.use_l2),
+    ("local-fim: %s | url=%s | fmt=%s | thinking=%s | fim_order=%s | L1=%s L2=%s | single_line=%s balanced=%s validate=%s | idea=%s | cache_reuse=%s"):format(
+      o.enabled and "ON" or "OFF", eff_url, tostring(o.prompt_format), think_str, o.fim_order, tostring(o.use_l1), tostring(o.use_l2),
       tostring(o.single_line_non_idea), tostring(o.balanced_multiline), tostring(o.syntax_validate),
       tostring(o.idea_marker), tostring(o.cache_reuse)),
   }
@@ -209,6 +213,11 @@ local function open_debug()
   vim.bo[b].buftype, vim.bo[b].bufhidden, vim.bo[b].swapfile = "nofile", "wipe", false
   local out = {}
   vim.list_extend(out, fmt_status())
+  if l.post_info and type(l.post_info.thinking) == "string" and l.post_info.thinking ~= "" then
+    local th_hdr = l.post_info.thinking_unclosed and "=== THINKING (UNCLOSED / FILTERED) ===" or "=== THINKING (FILTERED) ==="
+    vim.list_extend(out, { "", th_hdr })
+    vim.list_extend(out, vim.split(l.post_info.thinking, "\n", { plain = true }))
+  end
   vim.list_extend(out, { "", "=== RAW COMPLETION ===" })
   vim.list_extend(out, vim.split(l.raw or "", "\n", { plain = true }))
   vim.list_extend(out, { "", "=== POST-PROCESSED ===" })

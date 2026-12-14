@@ -7,6 +7,10 @@ M.defaults = {
   cursor_debounce_ms = 250, -- cursor-only moves / InsertEnter
   filetypes = { rust = true },
   fim_order = "psm", -- "psm" | "spm"
+  prompt_format = "qwen_fim", -- "qwen_fim" (Base FIM: Qwen2.5-Coder) | "qwen_chat" (Instruct: Qwen4-35B-A3B)
+  enable_thinking = false, -- when true with prompt_format="qwen_chat", uses /v1/chat/completions with reasoning filtered out before apply
+  reasoning_effort = "low", -- Qwen4 thinking effort: "low" | "high" | "xhigh"
+  thinking_budget = 512, -- extra max_tokens headroom added for reasoning when enable_thinking=true
   repo_name = nil, -- default: basename of the project root
   use_l1 = true, -- cross-file skeletons (open buffers + related/sibling files)
   use_l2 = true, -- type defs + impl sigs + same-file decls + LSP call-target hover
@@ -52,10 +56,36 @@ M.defaults = {
   debug_log = false,
 }
 
+M.DEFAULT_URL = "http://127.0.0.1:8012/completion"
+
+--- Normalize a server URL (base URL, host:port, or full endpoint) into a clean URL string.
+function M.normalize_url(raw)
+  local u = type(raw) == "string" and raw:match("^%s*(.-)%s*$") or ""
+  if u == "" then
+    return M.DEFAULT_URL
+  end
+  if not u:match("^https?://") then
+    u = "http://" .. u
+  end
+  return (u:gsub("/+$", ""))
+end
+
+--- Default server URL: reads `$LLAMA_SERVER_URL` if set and non-empty, else `http://127.0.0.1:8012/completion`.
+function M.default_url()
+  local env = vim.env.LLAMA_SERVER_URL
+  if type(env) == "string" and env:match("%S") then
+    return M.normalize_url(env)
+  end
+  return M.DEFAULT_URL
+end
+
 M.options = vim.deepcopy(M.defaults)
 
 function M.setup(opts)
-  M.options = vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), opts or {})
+  local base = vim.deepcopy(M.defaults)
+  base.url = M.default_url()
+  M.options = vim.tbl_deep_extend("force", base, opts or {})
+  M.options.url = M.normalize_url(M.options.url)
   return M.options
 end
 

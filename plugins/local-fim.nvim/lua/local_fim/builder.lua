@@ -9,6 +9,7 @@ local M = {}
 
 M.STOP = {
   "<|endoftext|>",
+  "<|im_end|>",
   "<|fim_prefix|>",
   "<|fim_middle|>",
   "<|fim_suffix|>",
@@ -16,6 +17,53 @@ M.STOP = {
   "<|repo_name|>",
   "<|file_sep|>",
 }
+
+M.CHAT_STOP = {
+  "<|im_end|>",
+  "<|endoftext|>",
+  "<END>",
+  "</END>",
+}
+
+local CHAT_FIM_SYS = table.concat({
+  "<|im_start|>system",
+  "You are a Fill-in-the-Middle code completion engine.",
+  "Rules:",
+  "1. Output ONLY the exact text to insert between <prefix> and <suffix>, followed by <END>.",
+  "2. NEVER repeat any text from <prefix> or <suffix>. NEVER output markdown or backticks.",
+  "3. If nothing needs to be inserted (block is already complete), output only <END>.<|im_end|>",
+}, "\n") .. "\n"
+
+local CHAT_FIX_SYS_SINGLE = table.concat({
+  "<|im_start|>system",
+  "Rewrite the broken code line to fix the compiler/syntax error.",
+  "Output ONLY the repaired single line of code (preserve valid keywords like `let`), no leading indentation, no markdown, no explanation.<|im_end|>",
+}, "\n") .. "\n"
+
+local CHAT_FIX_SYS_MULTI = table.concat({
+  "<|im_start|>system",
+  "Rewrite the broken code block to fix the compiler/syntax error.",
+  "Output ONLY the repaired code block (no markdown fences, no explanation), followed by <END>.<|im_end|>",
+}, "\n") .. "\n"
+
+local CHAT_THINK_FIM_SYS = table.concat({
+  "You are a Fill-in-the-Middle code completion engine.",
+  "Rules:",
+  "1. Output ONLY the exact characters to insert at the cursor between <prefix> and <suffix>, followed by <END>.",
+  "2. Continue directly from the very last character of <prefix> — NEVER repeat any characters or words from <prefix> or <suffix>.",
+  "3. NEVER output markdown fences, backticks, or explanations.",
+  "4. If nothing needs to be inserted (the block is already complete), output ONLY <END>.",
+}, "\n")
+
+local CHAT_THINK_FIX_SYS_SINGLE = table.concat({
+  "Rewrite the broken code line to fix the compiler/syntax error.",
+  "Output ONLY the repaired single line of code (preserve valid keywords like `let`), no leading indentation, no markdown, no explanation.",
+}, "\n")
+
+local CHAT_THINK_FIX_SYS_MULTI = table.concat({
+  "Rewrite the broken code block to fix the compiler/syntax error.",
+  "Output ONLY the repaired code block (no markdown fences, no explanation), followed by <END>.",
+}, "\n")
 
 local function header(path)
   return "<|file_sep|>" .. path .. "\n"
@@ -139,15 +187,68 @@ function M.build(snap, cfg)
   -- L3 (prefix/suffix are NOT trimmed: indentation at the end of prefix is significant)
   local prefix = util.norm_nl(snap.prefix or "")
   local suffix = util.norm_nl(snap.suffix or "")
-  local fim
-  if cfg.fim_order == "spm" then
-    fim = "<|fim_suffix|>" .. suffix .. "<|fim_prefix|>" .. prefix .. "<|fim_middle|>"
-  else
-    fim = "<|fim_prefix|>" .. prefix .. "<|fim_suffix|>" .. suffix .. "<|fim_middle|>"
-  end
-  local l3 = header(snap.current_path or "untitled") .. fim
+  local prompt_format = cfg.prompt_format or "qwen_fim"
+  local thinking = (prompt_format == "qwen_chat") and (cfg.enable_thinking == true)
+  local endpoint = "completion"
+  local prompt, messages
 
-  local prompt = l0 .. l1 .. l2 .. l3
+  if prompt_format == "qwen_chat" then
+    local ctx_blocks = {}
+    if l1 ~= "" then
+      ctx_blocks[#ctx_blocks + 1] = l1
+    end
+    if l2 ~= "" then
+      ctx_blocks[#ctx_blocks + 1] = l2
+    end
+    local ctx_str = (#ctx_blocks > 0) and ("<context>\n" .. table.concat(ctx_blocks, "\n") .. "</context>\n") or ""
+    local user_body
+    if snap.mode == "syntax_fix" and snap.fix_meta then
+      local fm = snap.fix_meta
+      local err_line = (fm.messages and #fm.messages > 0) and ("Error: " .. table.concat(fm.messages, "; ") .. "\n") or ""
+      user_body = ctx_str
+        .. "File: " .. (snap.current_path or "untitled") .. "\n"
+        .. "<before>\n" .. util.norm_nl(fm.before or "") .. "\n</before>\n"
+        .. "<after>\n" .. util.norm_nl(fm.after or "") .. "\n</after>\n"
+        .. err_line
+        .. "Broken code:\n" .. util.norm_nl(fm.broken or "")
+    else
+      user_body = ctx_str
+        .. "File: " .. (snap.current_path or "untitled") .. "\n"
+        .. "<prefix>" .. prefix .. "</prefix>\n"
+        .. "<suffix>" .. suffix .. "</suffix>"
+    end
+    if thinking then
+      endpoint = "chat"
+      local sys_msg
+      if snap.mode == "syntax_fix" and snap.fix_meta then
+        sys_msg = (snap.multiline_fix == true) and CHAT_THINK_FIX_SYS_MULTI or CHAT_THINK_FIX_SYS_SINGLE
+      else
+        sys_msg = CHAT_THINK_FIM_SYS
+      end
+      messages = {
+        { role = "system", content = sys_msg },
+        { role = "user", content = user_body },
+      }
+      prompt = "[system]\n" .. sys_msg .. "\n\n[user]\n" .. user_body
+    else
+      local sys
+      if snap.mode == "syntax_fix" and snap.fix_meta then
+        sys = (snap.multiline_fix == true) and CHAT_FIX_SYS_MULTI or CHAT_FIX_SYS_SINGLE
+      else
+        sys = CHAT_FIM_SYS
+      end
+      prompt = sys .. "<|im_start|>user\n" .. user_body .. "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    end
+  else
+    local fim
+    if cfg.fim_order == "spm" then
+      fim = "<|fim_suffix|>" .. suffix .. "<|fim_prefix|>" .. prefix .. "<|fim_middle|>"
+    else
+      fim = "<|fim_prefix|>" .. prefix .. "<|fim_suffix|>" .. suffix .. "<|fim_middle|>"
+    end
+    local l3 = header(snap.current_path or "untitled") .. fim
+    prompt = l0 .. l1 .. l2 .. l3
+  end
 
   local single_line, balanced_multiline
   if snap.mode == "syntax_fix" then
@@ -175,20 +276,35 @@ function M.build(snap, cfg)
     n_predict = cfg.n_predict_inline or 64
   end
 
-  local stop = vim.deepcopy(M.STOP)
-  if single_line then
-    table.insert(stop, 1, "\n")
+  local params
+  if thinking then
+    -- Do NOT pass "\n" or "<END>" in server-side `stop` when thinking is enabled:
+    -- llama-server checks stop sequences inside `<think>`, which would abort before `</think>`.
+    -- Single-line / balanced early-stopping runs client-side on `delta.content` via SSE instead.
+    params = {
+      max_tokens = n_predict + (cfg.thinking_budget or 512),
+      temperature = 0.0,
+      top_p = 1.0,
+      repeat_penalty = 1.0,
+      cache_prompt = true,
+      id_slot = 0,
+      reasoning_effort = cfg.reasoning_effort or "low",
+    }
+  else
+    local stop = vim.deepcopy(prompt_format == "qwen_chat" and M.CHAT_STOP or M.STOP)
+    if single_line then
+      table.insert(stop, 1, "\n")
+    end
+    params = {
+      n_predict = n_predict,
+      temperature = 0.0,
+      top_p = 1.0,
+      repeat_penalty = 1.0,
+      cache_prompt = true,
+      id_slot = 0,
+      stop = stop,
+    }
   end
-
-  local params = {
-    n_predict = n_predict,
-    temperature = 0.0,
-    top_p = 1.0,
-    repeat_penalty = 1.0,
-    cache_prompt = true,
-    id_slot = 0,
-    stop = stop,
-  }
   if cfg.cache_reuse ~= nil then
     params.n_cache_reuse = cfg.cache_reuse
   end
@@ -211,9 +327,12 @@ function M.build(snap, cfg)
   debug.single_line = single_line
   debug.balanced_multiline = balanced_multiline
   debug.fim_order = cfg.fim_order
+  debug.prompt_format = prompt_format
+  debug.thinking = thinking
+  debug.reasoning_effort = thinking and (cfg.reasoning_effort or "low") or nil
   debug.bytes = #prompt
   debug.tier_bytes = { l0 = #l0, l1 = #l1, l2 = #l2 }
-  return { prompt = prompt, params = params, debug_meta = debug }
+  return { prompt = prompt, messages = messages, endpoint = endpoint, params = params, debug_meta = debug }
 end
 
 return M

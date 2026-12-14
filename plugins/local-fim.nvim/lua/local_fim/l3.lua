@@ -270,7 +270,8 @@ function M.collect(ctx, row, col, rel_path, b, opts)
   end
   local cur_before = ctx:line(cut_row):sub(1, cut_col)
   local cur_after = ctx:line(rest_row):sub(rest_col + 1)
-  local blank_inline = (res.mode == "inline")
+  local blank_inline = (not opts.keep_blank_indent)
+    and (res.mode == "inline")
     and (cur_before:match("^[ \t]+$") ~= nil)
     and (cur_after:match("^[ \t]*$") ~= nil)
 

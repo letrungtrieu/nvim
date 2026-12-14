@@ -151,7 +151,10 @@ local function send(buf, my_seq, tick, row, col, r, out, snapshot_info, delim_me
   local is_fix = (req_opts.fix_mode == true)
   local start_mode = req_opts.start_mode or "i"
   local t0 = vim.uv.hrtime()
+  local is_chat = (out.endpoint == "chat")
+  local thinking = out.debug_meta and out.debug_meta.thinking == true
   local balanced = out.debug_meta and out.debug_meta.balanced_multiline == true
+  local single_line = out.debug_meta and out.debug_meta.single_line == true
   local stream_opts = nil
   if balanced then
     local lang = delim_meta and delim_meta.lang or ""
@@ -160,8 +163,18 @@ local function send(buf, my_seq, tick, row, col, r, out, snapshot_info, delim_me
     local blank_indent = r.blank_line_indent
     stream_opts = {
       stream = true,
+      endpoint = out.endpoint,
+      messages = out.messages,
       on_text = function(acc, delta)
-        local clean, stopped = post.cut_stops(acc)
+        local eval_acc = acc
+        if thinking then
+          local stripped, _, unclosed = post.strip_thinking(acc, false)
+          if unclosed then
+            return false
+          end
+          eval_acc = stripped
+        end
+        local clean, stopped = post.cut_stops(eval_acc)
         if stopped then
           return true, clean, "stop_token"
         end
@@ -191,6 +204,35 @@ local function send(buf, my_seq, tick, row, col, r, out, snapshot_info, delim_me
         return false
       end,
     }
+  elseif thinking and single_line then
+    stream_opts = {
+      stream = true,
+      endpoint = out.endpoint,
+      messages = out.messages,
+      on_text = function(acc, delta)
+        local stripped, _, unclosed = post.strip_thinking(acc, false)
+        if unclosed then
+          return false
+        end
+        local clean, stopped = post.cut_stops(stripped)
+        if stopped then
+          return true, clean, "stop_token"
+        end
+        if delta:find("\n", 1, true) then
+          local nl = clean:find("\n", 1, true)
+          if nl then
+            return true, clean:sub(1, nl - 1), "line_cut"
+          end
+        end
+        return false
+      end,
+    }
+  elseif is_chat then
+    stream_opts = {
+      stream = false,
+      endpoint = out.endpoint,
+      messages = out.messages,
+    }
   end
 
   S.req_ctx = { buf = buf, tick = tick, row = row, col = col }
@@ -209,6 +251,11 @@ local function send(buf, my_seq, tick, row, col, r, out, snapshot_info, delim_me
     local text, post_info = post.run(res.content or "", {
       mode = r.mode,
       multiline_fix = r.multiline_fix,
+      prompt_format = o.prompt_format,
+      thinking = thinking,
+      thinking_separated = is_chat,
+      reasoning = res.reasoning,
+      stop_type = res.stop_type,
       prefix = r.prefix,
       suffix = r.suffix,
       single_line = out.debug_meta and out.debug_meta.single_line,
@@ -309,6 +356,7 @@ local function fire(buf, my_seq, tick, row, col, force)
   local r = l3.collect(ctx, row, col, rel, o.budgets, {
     anchor = (ctx.root and ctx.lang == "rust") and "ts" or "discrete",
     comment_spec = spec,
+    keep_blank_indent = (o.prompt_format == "qwen_chat" and o.enable_thinking == true),
   })
   local snap = {
     repo_name = o.repo_name or (root and vim.fs.basename(root)) or "repo",
@@ -509,10 +557,17 @@ local function fire_fix(buf, my_seq, tick, row, col, start_mode, range_start, ra
   if not r then
     return
   end
+  local fix_before_lines = ctx:get_lines(r.anchor_row or 0, fix_start)
+  local fix_meta = {
+    broken = r.broken,
+    messages = diag and diag.messages or {},
+    before = table.concat(fix_before_lines, "\n"),
+    after = r.suffix or "",
+  }
   local snap = {
     repo_name = o.repo_name or (root and vim.fs.basename(root)) or "repo",
     current_path = rel, prefix = r.prefix, suffix = r.suffix, mode = r.mode,
-    multiline_fix = r.multiline_fix, l1 = {}, l2 = {},
+    multiline_fix = r.multiline_fix, fix_meta = fix_meta, l1 = {}, l2 = {},
   }
   if o.use_l1 then
     snap.l1 = lsp_context.l1(buf, ctx, rel, root)
